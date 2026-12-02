@@ -7,6 +7,8 @@ require_once __DIR__ . '/functions.php';
 require_once __DIR__ . '/claim_group_helper.php';
 require_once __DIR__ . '/qm_helper.php';
 require_once __DIR__ . '/analytics_access_helper.php';
+require_once __DIR__ . '/includes/8d_extension.php';
+require_once __DIR__ . '/includes/8d_documents.php';
 require_login();
 
 $id = (int)($_GET['id'] ?? 0);
@@ -30,6 +32,13 @@ if (!$claim) {
     die('Reklamation nicht gefunden.');
 }
 
+$eightdCatalog = eightd_catalog($db);
+$ext = eightd_claim_detail($db, $id);
+$fmt = static fn($v) => htmlspecialchars((string)($v===null || $v===''?'-':$v),ENT_QUOTES,'UTF-8');
+$yesNo=['yes'=>'Ja','no'=>'Nein','unknown'=>'Noch ungeklärt'];
+$statusLabels=['open'=>'Noch ungeklärt','suspected'=>'Vermutet','confirmed'=>'Bestätigt'];
+$channelLabels=['email'=>'E-Mail','phone'=>'Telefon','customer_portal'=>'Kundenportal','internal_detection'=>'Interne Feststellung','workbench'=>'Workbench','other'=>'Sonstige'];
+
 $claimPriority = (string)($claim['priority'] ?? 'medium');
 $claimProcessingMap = [
     'low' => ['label' => '10 Tage (2 Arbeitswochen)', 'days' => 10],
@@ -49,21 +58,15 @@ $claimViewUser = current_user();
 $claimViewUserId = (int)($claimViewUser['id'] ?? 0);
 $claimViewUserRole = (string)($claimViewUser['role'] ?? '');
 $claimViewCanSeeAllActions = ($claimViewUserRole === 'admin');
-$claimViewCanSeeAnalytics = analytics_can_view($claimViewUser);
 
 $actionsWhereSql = 'WHERE a.claim_id = ?';
 $actionsParams = [$id];
 
 if (!$claimViewCanSeeAllActions) {
-    /*
-     * Normale Mitarbeiter sehen:
-     * - zusätzliche Maßnahmen, die ihnen zugewiesen wurden
-     * - zusätzliche Maßnahmen, die sie selbst an andere vergeben haben
-     *
-     * Fremde Maßnahmen bleiben weiterhin ausgeblendet.
-     */
-    $actionsWhereSql .= ' AND (a.responsible_user_id = ? OR a.created_by = ?)';
-    $actionsParams[] = $claimViewUserId;
+    // Normale User sehen in der Reklamation nur ihre eigenen Maßnahmen.
+    // Die Reklamation selbst kann über Verantwortung/Gruppe sichtbar sein,
+    // aber fremde Maßnahmen bleiben ausgeblendet.
+    $actionsWhereSql .= ' AND a.responsible_user_id = ?';
     $actionsParams[] = $claimViewUserId;
 }
 
@@ -75,72 +78,6 @@ $actionsStmt = $db->prepare("SELECT a.*, u.name AS responsible_name, u.email AS 
     ORDER BY FIELD(a.status, 'open','in_progress','done','cancelled'), a.due_date ASC, a.created_at DESC");
 $actionsStmt->execute($actionsParams);
 $actions = $actionsStmt->fetchAll();
-
-/*
- * Für den Abschluss von D8 werden alle noch offenen Zusatzmaßnahmen geprüft,
- * unabhängig davon, welche davon der aktuelle Benutzer in der Tabelle sehen darf.
- */
-$closureBlockingActionsStmt = $db->prepare("SELECT
-        a.id,
-        a.title,
-        a.status,
-        a.due_date,
-        a.responsible_user_id,
-        COALESCE(NULLIF(u.name, ''), 'Nicht zugewiesen') AS responsible_name
-    FROM claim_actions a
-    LEFT JOIN users u ON u.id = a.responsible_user_id
-    WHERE a.claim_id = ?
-      AND a.status IN ('open', 'in_progress')
-    ORDER BY
-        CASE WHEN a.due_date IS NULL THEN 1 ELSE 0 END,
-        a.due_date ASC,
-        a.created_at ASC");
-$closureBlockingActionsStmt->execute([$id]);
-$closureBlockingActions = $closureBlockingActionsStmt->fetchAll();
-
-$myAssignedActions = [];
-$myDelegatedActions = [];
-$actionGroups = [];
-
-if ($claimViewCanSeeAllActions) {
-    if ($actions) {
-        $actionGroups[] = [
-            'title' => 'Alle zusätzlichen Maßnahmen',
-            'description' => 'Alle zusätzlich vergebenen Aufgaben dieser Reklamation.',
-            'actions' => $actions,
-        ];
-    }
-} else {
-    foreach ($actions as $actionRow) {
-        $isAssignedToCurrentUser = (int)($actionRow['responsible_user_id'] ?? 0) === $claimViewUserId;
-        $isCreatedByCurrentUser = (int)($actionRow['created_by'] ?? 0) === $claimViewUserId;
-
-        if ($isAssignedToCurrentUser) {
-            $myAssignedActions[] = $actionRow;
-            continue;
-        }
-
-        if ($isCreatedByCurrentUser) {
-            $myDelegatedActions[] = $actionRow;
-        }
-    }
-
-    if ($myAssignedActions) {
-        $actionGroups[] = [
-            'title' => 'Meine zugewiesenen Maßnahmen',
-            'description' => 'Zusätzliche Aufgaben, die dir in dieser Reklamation persönlich zugewiesen wurden.',
-            'actions' => $myAssignedActions,
-        ];
-    }
-
-    if ($myDelegatedActions) {
-        $actionGroups[] = [
-            'title' => 'Von mir vergebene Maßnahmen',
-            'description' => 'Zusätzliche Aufgaben, die du anderen Mitarbeitenden in dieser Reklamation übertragen hast.',
-            'actions' => $myDelegatedActions,
-        ];
-    }
-}
 
 $filesStmt = $db->prepare("SELECT f.*, u.name AS uploaded_by_name
     FROM claim_files f
@@ -193,16 +130,6 @@ $historyStmt->execute([$id]);
 $history = $historyStmt->fetchAll();
 
 $users = get_users_for_select(isset($claim['standort_id']) ? (int)$claim['standort_id'] : null);
-
-/*
- * Zusatzmaßnahmen sind Delegationen an andere Personen.
- * Die aktuell angemeldete Person wird deshalb nicht angeboten.
- */
-$usersForActionAssignment = array_values(array_filter(
-    $users,
-    static fn(array $userRow): bool => (int)($userRow['id'] ?? 0) !== $claimViewUserId
-));
-
 $claimGroups = claim_groups_for_claim($id);
 
 function claim_view_group_is_quality(array $group): bool
@@ -224,46 +151,52 @@ $qmFieldsEnabled = false;
 $qmClaimLabels = [];
 $qmSimilarClaims = [];
 $qmRepeatLevel = 'green';
+
+try {
+    $qmFieldsEnabled = qm_claim_fields_enabled();
+    $qmClaimLabels = $qmFieldsEnabled ? qm_claim_labels($claim) : [];
+    $qmSimilarClaims = $qmFieldsEnabled ? qm_find_similar_claims($db, $claim, 90, 8) : [];
+    $qmRepeatLevel = qm_repeat_level($qmSimilarClaims);
+} catch (Throwable $e) {
+    error_log('QM Block in claim_view fehlgeschlagen: ' . $e->getMessage());
+}
+
+$claimSourceUrl = trim((string)($claim['source_url'] ?? ''));
+$claimSourceLinkValid = filter_var($claimSourceUrl, FILTER_VALIDATE_URL)
+    && in_array(strtolower((string)parse_url($claimSourceUrl, PHP_URL_SCHEME)), ['http', 'https'], true);
+
 $qmAiAnalysis = null;
 $qmAiSimilarities = [];
+
+try {
+    $qmAiAnalysis = qm_latest_ai_analysis($db, $id);
+    $qmAiSimilarities = qm_latest_ai_similarities($db, $id);
+} catch (Throwable $e) {
+    error_log('QM KI-Light Block in claim_view fehlgeschlagen: ' . $e->getMessage());
+}
+
 $qmAiFeedbackRows = [];
 
-/*
- * Vertrauliche QM-Daten werden nur für Rollen geladen,
- * die auch auf auswertungen.php zugreifen dürfen.
- */
-if ($claimViewCanSeeAnalytics) {
-    try {
-        $qmFieldsEnabled = qm_claim_fields_enabled();
-        $qmClaimLabels = $qmFieldsEnabled ? qm_claim_labels($claim) : [];
-        $qmSimilarClaims = $qmFieldsEnabled ? qm_find_similar_claims($db, $claim, 90, 8) : [];
-        $qmRepeatLevel = qm_repeat_level($qmSimilarClaims);
-    } catch (Throwable $e) {
-        error_log('QM Block in claim_view fehlgeschlagen: ' . $e->getMessage());
-    }
-
-    try {
-        $qmAiAnalysis = qm_latest_ai_analysis($db, $id);
-        $qmAiSimilarities = qm_latest_ai_similarities($db, $id);
-    } catch (Throwable $e) {
-        error_log('QM KI-Light Block in claim_view fehlgeschlagen: ' . $e->getMessage());
-    }
-
-    try {
-        $qmAiFeedbackRows = qm_latest_ai_feedback($db, $id);
-    } catch (Throwable $e) {
-        error_log('QM Feedback Block in claim_view fehlgeschlagen: ' . $e->getMessage());
-    }
+try {
+    $qmAiFeedbackRows = qm_latest_ai_feedback($db, $id);
+} catch (Throwable $e) {
+    error_log('QM Feedback Block in claim_view fehlgeschlagen: ' . $e->getMessage());
 }
 
 
 $doneCount = 0;
-$currentStepIndex = 0;
+$firstUnfinishedIndex = null;
 $inProgressIndex = null;
+$unfinishedD1Index = null;
 
 foreach ($steps as $index => $step) {
     if ($step['status'] === 'done') {
         $doneCount++;
+        continue;
+    }
+    $firstUnfinishedIndex ??= $index;
+    if ($step['step_key'] === 'D1') {
+        $unfinishedD1Index = $index;
     }
     if ($step['status'] === 'in_progress' && $inProgressIndex === null) {
         $inProgressIndex = $index;
@@ -273,444 +206,414 @@ foreach ($steps as $index => $step) {
 $stepCount = count($steps);
 $progress = $stepCount > 0 ? (int)round($doneCount / $stepCount * 100) : 0;
 
-if ($stepCount > 0) {
-    if ($inProgressIndex !== null) {
-        $currentStepIndex = $inProgressIndex;
-    } elseif ($doneCount >= $stepCount) {
-        $currentStepIndex = $stepCount - 1;
-    } else {
-        $currentStepIndex = max(0, min($doneCount, $stepCount - 1));
-    }
-}
+$currentStepIndex = $unfinishedD1Index ?? $inProgressIndex ?? $firstUnfinishedIndex ?? max(0, $stepCount - 1);
 
 $trackProgress = $stepCount > 1 ? (int)round(($currentStepIndex / ($stepCount - 1)) * 100) : 0;
 
+// Abschlussprüfung: unabhängig von der sichtbaren Maßnahmenliste immer alle offenen Maßnahmen prüfen.
+$claimCloseUnfinishedSteps = array_values(array_filter(
+    $steps,
+    static fn(array $step): bool => (string)($step['status'] ?? '') !== 'done'
+));
+
+$claimCloseBlockingActions = [];
+try {
+    $claimCloseBlockingStmt = $db->prepare("SELECT
+            a.id,
+            a.title,
+            a.status,
+            a.due_date,
+            COALESCE(NULLIF(u.name, ''), 'Nicht zugewiesen') AS responsible_name
+        FROM claim_actions a
+        LEFT JOIN users u ON u.id = a.responsible_user_id
+        WHERE a.claim_id = ?
+          AND a.status IN ('open', 'in_progress')
+        ORDER BY
+            CASE WHEN a.due_date IS NULL THEN 1 ELSE 0 END,
+            a.due_date ASC,
+            a.created_at ASC");
+    $claimCloseBlockingStmt->execute([$id]);
+    $claimCloseBlockingActions = $claimCloseBlockingStmt->fetchAll();
+} catch (Throwable $e) {
+    error_log('Abschlussprüfung in claim_view fehlgeschlagen: ' . $e->getMessage());
+}
+
+$claimCloseReady = !$claimCloseUnfinishedSteps && !$claimCloseBlockingActions;
+$claimCloseAutoOpen = can_edit()
+    && (string)($claim['status'] ?? '') !== 'closed'
+    && (string)($_GET['close_dialog'] ?? '') === '1';
+
+$claimViewIsClosed = in_array((string)$claim['status'], ['closed', 'rejected', 'archived'], true);
+$claimViewTone = 'dark';
+if (!$claimViewIsClosed) {
+    if ((string)$claim['status'] === 'overdue' || (string)$claim['priority'] === 'critical') {
+        $claimViewTone = 'red';
+    } elseif ((string)$claim['status'] === 'waiting' || (string)$claim['priority'] === 'high') {
+        $claimViewTone = 'yellow';
+    }
+}
+
+function claim_view_action_tone(array $action): string
+{
+    if (in_array((string)($action['status'] ?? ''), ['done', 'cancelled'], true)) {
+        return 'dark';
+    }
+
+    $level = action_traffic_level($action);
+    return $level === 'red' ? 'red' : ($level === 'yellow' ? 'yellow' : 'dark');
+}
+
+function claim_view_info(string $title, string $text, string $example = ''): string
+{
+    return '<span class="claimview-info-wrap no-print">'
+        . '<button type="button" class="claimview-info-icon" aria-label="Erklärung zu ' . e($title) . ' anzeigen" aria-expanded="false"'
+        . ' data-cv-title="' . e($title) . '" data-cv-info="' . e($text) . '"'
+        . ($example !== '' ? ' data-cv-example="' . e($example) . '"' : '')
+        . '>i</button></span>';
+}
+
+$eightdFieldHelp = [
+    'case_reference_type' => ['Bezug des Vorfalls', 'Gibt an, ob der Vorfall einen Artikel betrifft oder ohne Artikelbezug erfasst wird.'],
+    'article_reference' => ['Charge / Referenz', 'Referenz oder Charge des betroffenen Artikels.'],
+    'delivery_note' => ['Lieferschein', 'Nummer des zugehörigen Lieferscheins.'],
+];
+if (is_file(__DIR__ . '/includes/8d_field_help.php')) {
+    $customFieldHelp = require __DIR__ . '/includes/8d_field_help.php';
+    if (is_array($customFieldHelp)) {
+        $eightdFieldHelp = array_replace($eightdFieldHelp, $customFieldHelp);
+    }
+}
 require __DIR__ . '/header.php';
 ?>
 
 <style>
-.claim-layout {
-    align-items: flex-start;
-}
-
+.claim-layout { align-items:flex-start; }
+.claim-main, .claim-side { min-width:0; }
 .claim-main > .card,
-.claim-side .card {
+.claim-side .card,
+.claimview-card,
+.qm-card {
+    border:1px solid rgba(15,23,42,.11) !important;
+    border-radius:22px !important;
+    background:rgba(255,255,255,.94);
+    box-shadow:0 12px 34px rgba(15,23,42,.065);
+    overflow:hidden;
+}
+.claim-main > .card .card-header,
+.claim-side .card .card-header,
+.claimview-card .card-header,
+.qm-card .card-header {
+    border-bottom:1px solid rgba(15,23,42,.08) !important;
+    background:rgba(255,255,255,.94) !important;
+}
+.claim-side-sticky { position:sticky; top:88px; }
+
+.claimview-hero {
+    --cv-accent:#1f2937;
+    position:relative;
+    overflow:hidden;
+    padding:1.05rem 1.15rem;
+    margin-bottom:1rem !important;
+    border:2px solid var(--cv-accent);
+    border-radius:24px;
+    background:
+        radial-gradient(circle at var(--cv-x,84%) var(--cv-y,18%), rgba(13,110,253,.12), transparent 28%),
+        linear-gradient(145deg,rgba(255,255,255,.99),rgba(247,249,252,.95));
+    box-shadow:0 14px 38px rgba(15,23,42,.075);
+}
+.claimview-hero::after {
+    content:""; position:absolute; width:180px; height:180px; right:-70px; bottom:-105px;
+    border-radius:50%; background:color-mix(in srgb,var(--cv-accent) 8%,transparent); pointer-events:none;
+}
+.claimview-tone-dark { --cv-accent:#20252b; }
+.claimview-tone-yellow { --cv-accent:#c68a00; }
+.claimview-tone-red { --cv-accent:#dc3545; }
+.claimview-hero.claimview-tone-red { animation:claimviewRedPulse 2.8s ease-in-out infinite; }
+@keyframes claimviewRedPulse {
+    0%,100% { box-shadow:0 14px 38px rgba(15,23,42,.075),0 0 0 0 rgba(220,53,69,.03); }
+    50% { box-shadow:0 16px 42px rgba(15,23,42,.085),0 0 0 5px rgba(220,53,69,.10); }
+}
+
+.claimview-heading-line { display:flex; align-items:center; flex-wrap:wrap; gap:.38rem; }
+.claimview-hero .claim-title { letter-spacing:-.025em; }
+.claimview-hero-actions { display:flex; flex-wrap:wrap; gap:.5rem; }
+.claimview-hero-actions .btn { min-height:42px; border-radius:12px; }
+
+.eightd-progress-card {
+    border:1px solid rgba(15,23,42,.11) !important;
+    border-radius:22px !important;
+    box-shadow:0 12px 34px rgba(15,23,42,.06);
+    background:linear-gradient(145deg,#fff,#f8faff);
+}
+.eightd-progress-card .card-body { padding:1.05rem 1.15rem; }
+.eightd-status-form .form-select,.eightd-status-form .btn { min-height:42px; }
+
+.claimview-section-title { display:flex; align-items:center; flex-wrap:wrap; gap:.4rem; }
+.claimview-facts { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr)); gap:.65rem 1rem; }
+.claimview-overview-facts { grid-template-columns:repeat(auto-fit,minmax(min(100%,10rem),1fr)); }
+.claimview-facts dt,.claimview-compact-list dt { font-size:.85rem; color:#526070; }
+.claimview-facts dd,.claimview-compact-list dd { margin:0; overflow-wrap:anywhere; }
+.claimview-facts dd { font-weight:600; }
+.claimview-overview-sections { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr)); gap:.8rem 1.2rem; }
+.claimview-overview-sections,.claimview-overview-notes { border-top:1px solid #e3e8ee; margin-top:.75rem; padding-top:.65rem; }
+.claimview-overview-heading { font-size:.9rem; font-weight:700; margin-bottom:.35rem; }
+.claimview-compact-list > div { display:flex; align-items:baseline; flex-wrap:wrap; gap:.1rem .5rem; margin-bottom:.2rem; font-size:.88rem; }
+.claimview-compact-list dd { min-width:0; }
+.claimview-overview-notes > div { display:grid; grid-template-columns:minmax(8rem,10rem) minmax(0,1fr); }
+@media (max-width: 575.98px) {
+    .claimview-overview-notes > div { grid-template-columns:1fr; margin-bottom:.45rem; }
+}
+.claimview-step-context { padding:.8rem; border:1px solid #e3e8ee; border-radius:12px; background:#f8fafc; }
+
+#stepsAccordion { padding:.75rem; background:#f8fafc; }
+.claim-step-item {
+    margin-bottom:.7rem;
+    border:2px solid rgba(32,37,43,.82) !important;
+    border-radius:17px !important;
+    overflow:hidden;
+    background:#fff;
+    box-shadow:0 7px 20px rgba(15,23,42,.045);
+}
+.claim-step-item:last-child { margin-bottom:0; }
+.claim-step-item.is-current-step,
+.claim-step-item.is-step-in_progress { border-color:#0d6efd !important; }
+.claim-step-item.is-step-done { border-color:#20252b !important; }
+.claim-step-item .accordion-button { padding:1rem 1.05rem; background:#fff; box-shadow:none !important; }
+.claim-step-item.is-current-step .accordion-button { background:rgba(13,110,253,.045); }
+.claim-step-item .accordion-body { padding:1rem 1.05rem 1.15rem; border-top:1px solid rgba(15,23,42,.07); }
+.claim-step-item textarea.form-control { min-height:155px; }
+.step-file-section { padding:.9rem; border:1px solid rgba(15,23,42,.08); border-radius:15px; background:#fbfcfe; }
+
+#actions > .card { border:0 !important; box-shadow:none !important; background:transparent; overflow:visible; }
+#actions > .card > .card-header {
+    border:1px solid rgba(15,23,42,.11) !important; border-radius:18px; margin-bottom:.55rem; padding:.9rem 1rem;
+    box-shadow:0 8px 24px rgba(15,23,42,.05);
+}
+.action-table { border-collapse:separate; border-spacing:0 .68rem; }
+.action-table thead th { border:0; background:transparent; color:#64748b; font-size:.78rem; text-transform:uppercase; letter-spacing:.035em; padding:.35rem .65rem; }
+.action-table tbody tr { --cv-action:#20252b; }
+.action-table tbody tr.claimview-action-yellow { --cv-action:#c68a00; }
+.action-table tbody tr.claimview-action-red { --cv-action:#dc3545; animation:claimviewActionPulse 2.8s ease-in-out infinite; }
+.action-table tbody td {
+    background:#fff !important; border-top:2px solid var(--cv-action) !important; border-bottom:2px solid var(--cv-action) !important;
+    padding:.8rem .7rem; vertical-align:middle;
+}
+.action-table tbody td:first-child { border-left:2px solid var(--cv-action) !important; border-radius:15px 0 0 15px; }
+.action-table tbody td:last-child { border-right:2px solid var(--cv-action) !important; border-radius:0 15px 15px 0; }
+.action-table tbody tr:hover td { background:#fbfcfe !important; }
+.action-table tbody tr.claimview-action-red td:nth-child(5),
+.action-table tbody tr.claimview-action-red td:nth-child(5) * { color:#b4232f !important; }
+.action-table tbody tr.claimview-action-yellow td:nth-child(5),
+.action-table tbody tr.claimview-action-yellow td:nth-child(5) * { color:#8a6100 !important; }
+.action-table tbody tr.claimview-action-dark td:nth-child(5),
+.action-table tbody tr.claimview-action-dark td:nth-child(5) * { color:#16191d !important; }
+@keyframes claimviewActionPulse {
+    0%,100% { filter:drop-shadow(0 0 0 rgba(220,53,69,0)); }
+    50% { filter:drop-shadow(0 0 5px rgba(220,53,69,.18)); }
+}
+.action-table .btn { border-radius:10px; }
+
+.claim-side .photo-card,
+.step-file-section .photo-card { border:1px solid rgba(15,23,42,.10); border-radius:15px; overflow:hidden; }
+.claim-side .list-group-item { border-radius:13px !important; border:1px solid rgba(15,23,42,.09) !important; margin-bottom:.5rem; }
+.audit-timeline-content { border:1px solid rgba(15,23,42,.08); border-radius:13px; padding:.72rem .8rem; background:#fbfcfe; }
+
+.claimview-info-wrap { display:inline-flex; align-items:center; flex:0 0 auto; }
+.claimview-info-icon {
+    width:21px; height:21px; padding:0; border:1px solid rgba(13,110,253,.28); border-radius:50%;
+    background:rgba(13,110,253,.07); color:#0b5ed7; display:inline-flex; align-items:center; justify-content:center;
+    font-size:.73rem; font-weight:900; line-height:1; cursor:pointer; transition:.18s ease;
+}
+.claimview-info-icon:hover,.claimview-info-icon:focus-visible { transform:translateY(-1px); background:rgba(13,110,253,.13); outline:none; box-shadow:0 5px 14px rgba(13,110,253,.14); }
+.claimview-info-backdrop { position:fixed; inset:0; z-index:12040; background:rgba(15,23,42,.40); backdrop-filter:blur(2px); display:none; }
+.claimview-info-backdrop.is-open { display:block; }
+.claimview-info-popover {
+    position:fixed; z-index:12050; width:min(410px,calc(100vw - 24px)); max-height:min(70vh,600px); overflow:hidden;
+    border:1px solid rgba(255,255,255,.14); border-radius:20px; background:rgba(17,24,39,.98); color:#f8fafc;
+    box-shadow:0 30px 80px rgba(0,0,0,.32); opacity:0; visibility:hidden; pointer-events:none; transform:translateY(6px) scale(.985); transition:.18s ease;
+}
+.claimview-info-popover.is-open { opacity:1; visibility:visible; pointer-events:auto; transform:none; }
+.claimview-info-head { display:grid; grid-template-columns:1fr auto; align-items:start; gap:.8rem; padding:1rem 1rem .65rem; border-bottom:1px solid rgba(255,255,255,.09); }
+.claimview-info-kicker { color:#93c5fd; font-size:.7rem; font-weight:800; letter-spacing:.08em; text-transform:uppercase; }
+.claimview-info-title { margin-top:.12rem; font-weight:800; }
+.claimview-info-close { width:38px; height:38px; border:0; border-radius:50%; background:rgba(255,255,255,.09); color:#fff; font-size:1.2rem; }
+.claimview-info-body { padding:.85rem 1rem 1rem; overflow:auto; max-height:calc(min(70vh,600px) - 70px); }
+.claimview-info-body p { margin:0 0 .7rem; color:#dbe4ef; line-height:1.55; }
+.claimview-info-example { padding:.75rem .8rem; border-radius:13px; background:rgba(59,130,246,.13); border:1px solid rgba(96,165,250,.2); color:#e5edf7; }
+body.claimview-info-open { overflow:hidden; }
+
+.claim-step-pending-files {
+    padding: .9rem;
+    border: 1px dashed rgba(13,110,253,.26);
     border-radius: 16px;
+    background: linear-gradient(180deg, rgba(239,246,255,.72), rgba(248,250,252,.82));
 }
-
-.claim-side-sticky {
-    position: sticky;
-    top: 96px;
-}
-
-@media (max-width: 991.98px) {
-    .claim-side-sticky {
-        position: static;
-    }
-}
-
-@media print {
-    .claim-layout {
-        display: block;
-    }
-
-    .claim-main,
-    .claim-side {
-        width: 100% !important;
-    }
-}
-
-.step-staged-files {
-    margin-top: .75rem;
-    padding: .8rem;
-    border: 1px dashed rgba(13, 110, 253, .35);
-    border-radius: 12px;
-    background: rgba(13, 110, 253, .035);
-}
-
-.step-staged-files-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: .45rem;
-    margin-bottom: .55rem;
-}
-
-.step-staged-files-title {
-    color: #0d6efd;
-    font-size: .79rem;
-    font-weight: 800;
-}
-
-.step-staged-file-list {
+.claim-step-preview-grid {
     display: grid;
-    gap: .45rem;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: .7rem;
 }
-
-.step-staged-file-item {
-    display: grid;
-    grid-template-columns: 88px minmax(0, 1fr) auto;
-    align-items: center;
-    gap: .75rem;
-    padding: .55rem .65rem;
-    border: 1px solid rgba(148, 163, 184, .2);
-    border-radius: 10px;
-    background: #fff;
-}
-
-.step-staged-file-preview-link {
+.claim-step-preview-card {
     position: relative;
-    display: flex;
-    width: 88px;
-    height: 66px;
-    overflow: hidden;
-    align-items: center;
-    justify-content: center;
-    border: 1px solid rgba(148, 163, 184, .28);
-    border-radius: 9px;
-    background: #f8fafc;
-    color: #475569;
-    text-decoration: none;
-}
-
-.step-staged-file-preview-link:hover {
-    border-color: rgba(13, 110, 253, .55);
-    color: #0d6efd;
-}
-
-.step-staged-file-preview-image {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-}
-
-.step-staged-file-preview-type {
-    padding: .25rem;
-    font-size: .72rem;
-    font-weight: 900;
-    letter-spacing: .04em;
-    text-align: center;
-    word-break: break-word;
-}
-
-.step-staged-file-preview-open {
-    position: absolute;
-    right: 3px;
-    bottom: 3px;
-    padding: 1px 5px;
-    border-radius: 999px;
-    background: rgba(15, 23, 42, .78);
-    color: #fff;
-    font-size: .58rem;
-    font-weight: 700;
-}
-
-.step-staged-file-main {
     min-width: 0;
-}
-
-@media (max-width: 575.98px) {
-    .step-staged-file-item {
-        grid-template-columns: 76px minmax(0, 1fr);
-    }
-
-    .step-staged-file-preview-link {
-        width: 76px;
-        height: 60px;
-    }
-
-    .step-staged-file-remove {
-        grid-column: 1 / -1;
-        width: 100%;
-    }
-}
-
-.step-staged-file-name {
     overflow: hidden;
-    color: #0f172a;
-    font-size: .79rem;
-    font-weight: 800;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    border: 1px solid rgba(15,23,42,.10);
+    border-radius: 14px;
+    background: #fff;
+    box-shadow: 0 7px 18px rgba(15,23,42,.06);
 }
-
-.step-staged-file-meta {
-    margin-top: .1rem;
-    color: #64748b;
-    font-size: .7rem;
-}
-
-.step-staged-file-remove {
-    flex: 0 0 auto;
-}
-
-.step-upload-hint {
-    margin-top: .42rem;
-    color: #64748b;
-    font-size: .72rem;
-}
-
-.step-upload-hint strong {
-    color: #334155;
-}
-
-
-.action-assignment-empty-note {
-    width: min(100%, 520px);
-    padding: .85rem 1rem;
-    border: 1px solid rgba(148, 163, 184, .28);
-    border-radius: 12px;
-    background: #f8fafc;
-    color: #64748b;
-    font-size: .82rem;
-}
-
-.claim-center-notice {
-    position: fixed;
-    z-index: 1085;
-    inset: 0;
+.claim-step-preview-media {
+    height: 112px;
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 1.25rem;
-}
-
-.claim-center-notice.is-hidden {
-    display: none;
-}
-
-.claim-center-notice-backdrop {
-    position: absolute;
-    inset: 0;
-    background: rgba(15, 23, 42, .58);
-    backdrop-filter: blur(2px);
-}
-
-.claim-center-notice-panel {
-    position: relative;
-    z-index: 1;
-    width: min(100%, 460px);
     overflow: hidden;
-    border: 1px solid rgba(148, 163, 184, .28);
-    border-radius: 18px;
-    background: #fff;
-    box-shadow: 0 24px 70px rgba(15, 23, 42, .28);
+    background: #f1f5f9;
+}
+.claim-step-preview-media img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.claim-step-preview-fileicon { font-size: 2rem; line-height: 1; }
+.claim-step-preview-meta { padding: .6rem .65rem .7rem; min-width: 0; }
+.claim-step-preview-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .78rem; font-weight: 750; color: #1f2937; }
+.claim-step-preview-size { margin-top: .16rem; color: #64748b; font-size: .69rem; }
+.claim-step-preview-remove {
+    position: absolute; top: .42rem; right: .42rem; width: 29px; height: 29px; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 50%;
+    background: rgba(17,24,39,.82); color: #fff; font-size: 1rem; line-height: 1;
+    box-shadow: 0 5px 14px rgba(15,23,42,.18);
+}
+.claim-step-preview-remove:hover,.claim-step-preview-remove:focus-visible { background: #111827; outline: 2px solid rgba(255,255,255,.9); }
+.claim-step-upload-saved-note { padding: .55rem .7rem; border-radius: 11px; background: #f8fafc; border: 1px solid rgba(15,23,42,.06); }
+
+.claimview-reveal-target { transition:opacity .5s ease,transform .5s cubic-bezier(.2,.7,.2,1); }
+html.claimview-reveal-ready .claimview-reveal-target:not(.is-visible) { opacity:0; transform:translateY(13px); }
+
+@media (max-width: 1199.98px) {
+    .claim-side-sticky { position:static; }
+}
+@media (max-width: 991.98px) {
+    .claimview-hero { padding:1rem; }
+    .claimview-hero > div:first-child { width:100%; }
+    .claimview-hero-actions { width:100%; margin-top:.75rem; }
+    .claimview-hero-actions .btn { flex:1; justify-content:center; }
+}
+@media (max-width: 767.98px) {
+    .claimview-hero { border-radius:20px; padding:.9rem; }
+    .claimview-hero .claim-title { font-size:1.35rem; line-height:1.18; }
+    .claim-main > .card,.claim-side .card,.claimview-card,.qm-card,.eightd-progress-card { border-radius:18px !important; }
+    #stepsAccordion { padding:.55rem; }
+    .claim-step-item { border-radius:15px !important; }
+    .claim-step-item .accordion-button { padding:.85rem; align-items:flex-start; flex-wrap:wrap; }
+    .claim-step-item .step-header-status { margin-left:0 !important; width:100%; padding-left:2.25rem; margin-top:.35rem; }
+    .claim-step-item .accordion-body { padding:.85rem; }
+    .step-upload-form > [class*="col-"] { width:100%; }
+    .claim-main .form-control,.claim-main .form-select,.claim-side .form-control,.claim-side .form-select { font-size:16px; min-height:46px; }
+    .action-table thead { display:none; }
+    .action-table,.action-table tbody { display:block; width:100%; }
+    .action-table tbody { padding:.3rem 0; }
+    .action-table tbody tr { display:block; margin-bottom:.8rem; border:2px solid var(--cv-action); border-radius:16px; overflow:hidden; background:#fff; }
+    .action-table tbody td { display:grid; grid-template-columns:92px minmax(0,1fr); gap:.6rem; border:0 !important; border-bottom:1px solid rgba(15,23,42,.07) !important; border-radius:0 !important; padding:.7rem .8rem; text-align:left !important; }
+    .action-table tbody td:last-child { border-bottom:0 !important; display:block; }
+    .action-table tbody td::before { color:#64748b; font-size:.72rem; font-weight:800; text-transform:uppercase; letter-spacing:.03em; }
+    .action-table tbody td:nth-child(1)::before { content:"Ampel"; }
+    .action-table tbody td:nth-child(2)::before { content:"D-Schritt"; }
+    .action-table tbody td:nth-child(3)::before { content:"Maßnahme"; }
+    .action-table tbody td:nth-child(4)::before { content:"Verantwortlich"; }
+    .action-table tbody td:nth-child(5)::before { content:"Frist"; }
+    .action-table tbody td:nth-child(6)::before { content:"Status"; }
+    .action-table tbody td:nth-child(7)::before { content:"Aktionen"; display:block; margin-bottom:.55rem; }
+    .action-table tbody td:nth-child(7) .btn,.action-table tbody td:nth-child(7) form { margin:.18rem .15rem .18rem 0; }
+    .action-table tbody td:nth-child(7) .btn { min-height:42px; }
+    .claimview-info-popover { left:10px !important; right:10px !important; bottom:max(10px,env(safe-area-inset-bottom)) !important; top:auto !important; width:auto; max-height:calc(100dvh - 70px); border-radius:22px; }
+    .claimview-info-body { max-height:calc(100dvh - 145px); }
+    .claimview-info-backdrop { display:none; }
+    .claimview-info-backdrop.is-open { display:block; }
 }
 
-.claim-center-notice-head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 1rem;
-    padding: 1rem 1.1rem .75rem;
-    border-bottom: 1px solid rgba(148, 163, 184, .18);
+.action-table tbody tr.claimview-action-dark td:first-child .bg-success { background:#20252b !important; color:#fff !important; }
+@media (max-width: 767.98px) {
+    .claimview-similar-table thead { display:none; }
+    .claimview-similar-table,.claimview-similar-table tbody { display:block; width:100%; }
+    .claimview-similar-table tbody { padding:.65rem; }
+    .claimview-similar-table tbody tr { display:block; border:1px solid rgba(15,23,42,.12); border-radius:15px; padding:.25rem .75rem; margin-bottom:.65rem; background:#fff; }
+    .claimview-similar-table tbody td { display:grid; grid-template-columns:92px minmax(0,1fr); gap:.55rem; padding:.6rem 0; border:0; border-bottom:1px solid rgba(15,23,42,.07); text-align:left !important; }
+    .claimview-similar-table tbody td:last-child { border-bottom:0; }
+    .claimview-similar-table tbody td::before { color:#64748b; font-size:.72rem; font-weight:800; text-transform:uppercase; }
+    .claimview-similar-table tbody td:nth-child(1)::before { content:"Reklamation"; }
+    .claimview-similar-table tbody td:nth-child(2)::before { content:"Fehlerbild"; }
+    .claimview-similar-table tbody td:nth-child(3)::before { content:"Bereich"; }
+    .claimview-similar-table tbody td:nth-child(4)::before { content:"Ähnlichkeit"; }
 }
 
-.claim-center-notice-title {
-    margin: 0;
-    color: #0f172a;
-    font-size: 1rem;
-    font-weight: 800;
+@media (prefers-reduced-motion: reduce) {
+    .claimview-hero.claimview-tone-red,.action-table tbody tr.claimview-action-red { animation:none !important; }
+    .claimview-reveal-target,.claimview-info-popover,.claimview-info-icon { transition:none !important; transform:none !important; }
+    html.claimview-reveal-ready .claimview-reveal-target:not(.is-visible) { opacity:1; transform:none; }
 }
-
-.claim-center-notice-body {
-    padding: 1rem 1.1rem;
-    color: #475569;
-    font-size: .9rem;
-    line-height: 1.55;
-    white-space: pre-line;
+@media print {
+    .claim-layout { display:block; }
+    .claim-main,.claim-side { width:100% !important; }
+    .claimview-info-popover,.claimview-info-backdrop { display:none !important; }
 }
-
-.claim-center-notice-actions {
-    display: flex;
-    justify-content: center;
-    padding: 0 1.1rem 1.1rem;
-}
-
-.claim-center-notice-panel.is-danger {
-    border-color: rgba(220, 53, 69, .28);
-}
-
-.claim-center-notice-panel.is-warning {
-    border-color: rgba(255, 193, 7, .42);
-}
-
-
-.d8-close-dialog {
-    position: fixed;
-    z-index: 1095;
-    inset: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 1.25rem;
-}
-
-.d8-close-dialog.is-hidden {
-    display: none;
-}
-
-.d8-close-dialog-backdrop {
-    position: absolute;
-    inset: 0;
-    background: rgba(15, 23, 42, .64);
-    backdrop-filter: blur(3px);
-}
-
-.d8-close-dialog-panel {
-    position: relative;
-    z-index: 1;
-    width: min(100%, 620px);
-    max-height: calc(100vh - 2.5rem);
-    overflow: auto;
-    border: 1px solid rgba(148, 163, 184, .26);
-    border-radius: 20px;
-    background: #fff;
-    box-shadow: 0 30px 90px rgba(15, 23, 42, .34);
-}
-
-.d8-close-dialog-head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 1rem;
-    padding: 1.15rem 1.25rem .9rem;
-    border-bottom: 1px solid rgba(148, 163, 184, .18);
-}
-
-.d8-close-dialog-kicker {
-    margin-bottom: .18rem;
-    color: #0d6efd;
-    font-size: .72rem;
-    font-weight: 900;
-    letter-spacing: .08em;
-    text-transform: uppercase;
-}
-
-.d8-close-dialog-title {
-    margin: 0;
-    color: #0f172a;
-    font-size: 1.16rem;
-    font-weight: 850;
-}
-
-.d8-close-dialog-body {
-    padding: 1.1rem 1.25rem;
-    color: #475569;
-    font-size: .91rem;
-    line-height: 1.55;
-}
-
-.d8-close-dialog-note {
-    padding: .85rem .95rem;
-    border: 1px solid rgba(25, 135, 84, .24);
-    border-radius: 12px;
-    background: rgba(25, 135, 84, .055);
-    color: #166534;
-}
-
-.d8-close-dialog-blocked {
-    padding: .9rem .95rem;
-    border: 1px solid rgba(220, 53, 69, .25);
-    border-radius: 12px;
-    background: rgba(220, 53, 69, .055);
-    color: #991b1b;
-}
-
-.d8-close-blocker-list {
-    display: grid;
-    gap: .55rem;
-    margin: .75rem 0 0;
-    padding: 0;
-    list-style: none;
-}
-
-.d8-close-blocker-item {
-    padding: .7rem .75rem;
-    border: 1px solid rgba(220, 53, 69, .16);
-    border-radius: 10px;
-    background: #fff;
-}
-
-.d8-close-blocker-title {
-    color: #7f1d1d;
-    font-weight: 800;
-}
-
-.d8-close-blocker-meta {
-    margin-top: .18rem;
-    color: #64748b;
-    font-size: .78rem;
-}
-
-.d8-close-dialog-actions {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: .65rem;
-    padding: .95rem 1.25rem 1.2rem;
-    border-top: 1px solid rgba(148, 163, 184, .18);
-    background: #f8fafc;
-}
-
-.d8-close-dialog-actions .btn {
-    min-width: 150px;
-}
-
-.d8-close-dialog-actions .btn:disabled {
-    cursor: not-allowed;
-    opacity: .5;
-}
-
-@media (max-width: 575.98px) {
-    .d8-close-dialog-actions {
-        display: grid;
-        grid-template-columns: 1fr;
-    }
-
-    .d8-close-dialog-actions .btn {
-        width: 100%;
-    }
-}
-
 </style>
 
 <div class="row g-4 claim-layout">
-    <div class="col-12 col-lg-8 claim-main">
+    <div class="col-12 col-xl-9 claim-main">
 
 
-<div class="card mb-4 eightd-progress-card no-print">
+<div class="claimview-hero claimview-tone-<?= e($claimViewTone) ?> claimview-reveal-target d-flex flex-wrap justify-content-between align-items-start gap-3">
+    <div>
+        <div class="text-muted small claimview-section-title">Reklamation<?= claim_view_info('Reklamation', 'Die farbliche Außenkante bewertet nur die aktuelle Aufmerksamkeit: Rot = kritisch oder überfällig, Gelb = erhöhte Aufmerksamkeit, Dunkel = unkritisch bzw. abgeschlossen.') ?></div>
+        <h1 class="h3 fw-bold claim-title mb-1"><?= e($claim['claim_number']) ?> · <?= e($claim['short_description']) ?></h1>
+        <div class="d-flex flex-wrap gap-2 align-items-center">
+            <?= status_badge($claim['status']) ?>
+            <span class="badge bg-dark" title="Bearbeitungszeitraum: <?= e($claimProcessingLabel) ?>"><?= e(priority_label($claim['priority'])) ?> · <?= e($claimProcessingLabel) ?></span>
+            <?= location_badge(isset($claim['standort_id']) ? (int)$claim['standort_id'] : null) ?>
+            <span class="text-muted">Partner: <?= e($claim['partner_name']) ?></span>
+            <?php foreach ($claimGroups as $group): ?>
+                <?= claim_group_badge($group) ?>
+            <?php endforeach; ?>
+        </div>
+    </div>
+    <div class="claimview-hero-actions no-print">
+        <a href="claims.php" class="btn btn-outline-secondary">Zurück</a>
+        <a href="claim_report.php?id=<?= (int)$claim['id'] ?>" class="btn btn-outline-dark" target="_blank">Bericht / PDF</a>
+    </div>
+</div>
+
+
+<div class="card mb-3 eightd-progress-card claimview-card claimview-reveal-target no-print">
     <div class="card-body">
         <div class="d-flex flex-column flex-xl-row justify-content-between gap-3 mb-4">
             <div>
-                <div class="text-muted small">8D-Fortschritt</div>
+                <div class="text-muted small claimview-section-title">8D-Fortschritt<?= claim_view_info('8D-Fortschritt', 'Zeigt, wie viele D-Schritte bereits abgeschlossen sind und welcher Schritt aktuell bearbeitet wird. Ein Klick auf D1–D8 springt direkt zum jeweiligen Bereich.') ?></div>
                 <div class="h4 fw-bold mb-1"><?= $progress ?>% abgeschlossen</div>
                 <div class="text-muted small">Aktueller Schritt: <?= e($steps[$currentStepIndex]['step_key'] ?? '-') ?> · <?= e($steps[$currentStepIndex]['title'] ?? '-') ?></div>
             </div>
             <?php if (can_edit()): ?>
-                <form method="post" action="claim_status_save.php" class="eightd-status-form">
+                <form
+                    method="post"
+                    action="claim_status_save.php"
+                    class="eightd-status-form"
+                    id="claimStatusForm"
+                    data-current-status="<?= e((string)$claim['status']) ?>"
+                >
                     <?= csrf_field() ?>
                     <input type="hidden" name="claim_id" value="<?= (int)$claim['id'] ?>">
-                    <label class="form-label small text-muted mb-1">Fallstatus ändern</label>
+                    <label class="form-label small text-muted mb-1 claimview-section-title">Fallstatus ändern<?= claim_view_info('Fallstatus', 'Der Fallstatus beschreibt den Gesamtzustand der Reklamation. Beim Wechsel auf „Abgeschlossen“ öffnet sich zuerst der Abschlussdialog. Dort werden D1–D8 und offene Maßnahmen noch einmal geprüft.', 'Beispiel: Bei 100 % D-Fortschritt kannst du „Abgeschlossen“ auswählen und anschließend den Abschluss bestätigen.') ?></label>
                     <div class="input-group">
-                        <select name="status" class="form-select">                            <?php
-                                $manualStatusOptions = ['new','in_progress','waiting','overdue','rejected','archived'];
-
-                                if ((string)$claim['status'] === 'closed') {
-                                    array_unshift($manualStatusOptions, 'closed');
-                                }
-                            ?>
-                            <?php foreach ($manualStatusOptions as $s): ?>
-                                <option value="<?= e($s) ?>" <?= $claim['status'] === $s ? 'selected' : '' ?>>
-                                    <?= e(status_label($s)) ?>
-                                </option>
+                        <select name="status" class="form-select" id="claimStatusSelect">
+                            <?php foreach (['new','in_progress','waiting','overdue','closed','rejected','archived'] as $s): ?>
+                                <option value="<?= e($s) ?>" <?= $claim['status'] === $s ? 'selected' : '' ?>><?= e(status_label($s)) ?></option>
                             <?php endforeach; ?>
                         </select>
                         <button class="btn btn-outline-primary">Speichern</button>
                     </div>
                     <div class="small text-muted mt-1">
-                        Der Abschluss erfolgt nach dem Speichern von <strong>D8</strong> über den Abschlussdialog.
+                        <?php if ($progress >= 100): ?>
+                            8D ist vollständig. Bei <strong>Abgeschlossen</strong> öffnet sich vor dem endgültigen Abschluss noch die QM-Prüfung.
+                        <?php else: ?>
+                            Ein endgültiger Abschluss ist möglich, sobald D1–D8 erledigt sind.
+                        <?php endif; ?>
                     </div>
                 </form>
             <?php endif; ?>
@@ -734,74 +637,74 @@ require __DIR__ . '/header.php';
     </div>
 </div>
 
-<div class="d-flex flex-wrap justify-content-between align-items-start gap-3 mb-4">
-    <div>
-        <div class="text-muted small">Reklamation</div>
-        <h1 class="h3 fw-bold claim-title mb-1"><?= e($claim['claim_number']) ?> · <?= e($claim['short_description']) ?></h1>
-        <div class="d-flex flex-wrap gap-2 align-items-center">
-            <?= status_badge($claim['status']) ?>
-            <span class="badge bg-dark" title="Bearbeitungszeitraum: <?= e($claimProcessingLabel) ?>"><?= e(priority_label($claim['priority'])) ?> · <?= e($claimProcessingLabel) ?></span>
-            <?= location_badge(isset($claim['standort_id']) ? (int)$claim['standort_id'] : null) ?>
-            <span class="text-muted">Partner: <?= e($claim['partner_name']) ?></span>
-            <?php foreach ($claimGroups as $group): ?>
-                <?= claim_group_badge($group) ?>
-            <?php endforeach; ?>
-        </div>
-    </div>
-    <div class="d-flex gap-2 no-print">
-        <a href="claims.php" class="btn btn-outline-secondary">Zurück</a>
-        <a href="claim_report.php?id=<?= (int)$claim['id'] ?>" class="btn btn-outline-dark" target="_blank">Bericht / PDF</a>
-    </div>
-</div>
-
 <div class="row g-4 mb-4">
     <div class="col-12">
-        <div class="card">
+        <div class="card claimview-card claimview-reveal-target">
             <div class="card-header bg-white fw-bold d-flex flex-wrap justify-content-between align-items-center gap-2">
-                <span>Stammdaten</span>
+                <span class="claimview-section-title">Reklamationsdetails<?= claim_view_info('Reklamationsdetails', 'Hier stehen die Grunddaten und alle erfassten Vorfalldetails. In den 8D-Schritten findest du jeweils die Angaben, die du für die Bearbeitung brauchst.') ?></span>
                 <?php if (can_edit()): ?>
                     <button type="button" class="btn btn-sm btn-outline-primary no-print" id="claimMetaEditOpen" data-claim-meta-open>
-                        Stammdaten bearbeiten
+                        Reklamation bearbeiten
                     </button>
                 <?php endif; ?>
             </div>
             <div class="card-body">
-                <div class="row g-3">
-                    <div class="col-md-3"><div class="text-muted small">Art</div><strong><?= e(status_label($claim['claim_type'])) ?></strong></div>
-                    <div class="col-md-3"><div class="text-muted small">Bearbeitungszeitraum</div><strong><?= e($claimProcessingLabel) ?></strong></div>
-                    <div class="col-md-3"><div class="text-muted small">Artikelnummer</div><strong><?= e($claim['article_number'] ?: '-') ?></strong></div>
-                    <div class="col-md-3"><div class="text-muted small">Artikelbezeichnung</div><strong><?= e($claim['article_name'] ?: '-') ?></strong></div>
-                    <div class="col-md-3"><div class="text-muted small">Menge betroffen</div><strong><?= e((string)($claim['quantity_affected'] ?? '-')) ?></strong></div>
-                    <div class="col-md-3"><div class="text-muted small">Verantwortlich</div><strong><?= e($claim['responsible_name'] ?? '-') ?></strong></div>
-                    <div class="col-md-3"><div class="text-muted small">Gruppen</div>
-                        <?php if ($claimGroups): ?>
-                            <div class="d-flex flex-wrap gap-1">
-                                <?php foreach ($claimGroups as $group): ?><?= claim_group_badge($group) ?><?php endforeach; ?>
-                            </div>
-                        <?php else: ?>
-                            <strong>-</strong>
-                        <?php endif; ?>
+                <dl class="claimview-facts claimview-overview-facts mb-0">
+                    <div><dt>Art</dt><dd><?= e(status_label($claim['claim_type'])) ?></dd></div>
+                    <?php if ($ext): ?>
+                        <div><dt>Unternehmen / Werk</dt><dd><?= $fmt($ext['site_name']) ?> · <?= $fmt($ext['area_name']) ?></dd></div>
+                    <?php endif; ?>
+                    <div><dt>Reklamationsdatum</dt><dd><?= e($claim['claim_date']) ?></dd></div>
+                    <div>
+                        <dt class="claimview-section-title">Bearbeitungszeitraum<?= claim_view_info('Bearbeitungszeitraum', 'Der Zeitraum wird aus der Priorität des Falls abgeleitet und dient als Standard für neu angelegte Maßnahmen.') ?></dt>
+                        <dd><?= e($claimProcessingLabel) ?></dd>
                     </div>
-                    <div class="col-md-3"><div class="text-muted small">Reklamationsdatum</div><strong><?= e($claim['claim_date']) ?></strong></div>
-                    <div class="col-md-3"><div class="text-muted small">Lieferdatum</div><strong><?= e($claim['delivery_date'] ?: '-') ?></strong></div>
-                    <div class="col-md-3"><div class="text-muted small">Erstellt von</div><strong><?= e($claim['creator_name'] ?? '-') ?></strong></div>
-                    <div class="col-md-3"><div class="text-muted small">Erstellt am</div><strong><?= e($claim['created_at']) ?></strong></div>
-                    <?php if (!empty($claim['source_module']) || !empty($claim['source_number'])): ?>
-                        <div class="col-md-3"><div class="text-muted small">Quelle</div><strong><?= e($claim['source_module'] ?: '-') ?></strong></div>
-                        <div class="col-md-3"><div class="text-muted small">Quellnummer</div><strong><?= e($claim['source_number'] ?: '-') ?></strong></div>
-                        <div class="col-md-6"><div class="text-muted small">Quell-Link</div>
-                            <?php if (!empty($claim['source_url'])): ?>
-                                <a href="<?= e($claim['source_url']) ?>" target="_blank" rel="noopener">Workbench-Vorgang öffnen</a>
-                            <?php else: ?>
-                                <strong>-</strong>
+                    <div>
+                        <dt>Verantwortlich</dt>
+                        <dd>
+                            <?= e($claim['responsible_name'] ?? '-') ?>
+                            <?php if (can_edit() && (int)($claim['responsible_user_id'] ?? 0) > 0): ?>
+                                <form method="post" action="claim_meta_save.php" class="mt-1 no-print">
+                                    <?= csrf_field() ?>
+                                    <input type="hidden" name="claim_id" value="<?= (int)$id ?>">
+                                    <input type="hidden" name="action" value="resend_responsible_mail">
+                                    <button type="submit" class="btn btn-sm btn-outline-secondary">E-Mail erneut senden</button>
+                                </form>
                             <?php endif; ?>
+                        </dd>
+                    </div>
+                    <?php if ($claimGroups): ?>
+                        <div>
+                            <dt>Gruppen</dt>
+                            <dd class="d-flex flex-wrap gap-1"><?php foreach ($claimGroups as $group): ?><?= claim_group_badge($group) ?><?php endforeach; ?></dd>
                         </div>
                     <?php endif; ?>
+                </dl>
+
+                <div class="claimview-overview-sections">
+                    <?php foreach ($claimOverviewSections as $title => $fields): ?>
+                        <?php $showSourceLink = $title === 'Erfassung / Quelle' && $claimSourceLinkValid; ?>
+                        <?php if (!$fields && !$showSourceLink) { continue; } ?>
+                        <section>
+                            <h3 class="claimview-overview-heading"><?= e($title) ?></h3>
+                            <dl class="claimview-compact-list mb-0">
+                                <?php foreach ($fields as $label => $value): ?>
+                                    <div><dt><?= e($label) ?></dt><dd><?= e((string)$value) ?></dd></div>
+                                <?php endforeach; ?>
+                                <?php if ($showSourceLink): ?>
+                                    <div><dt>Quell-Link</dt><dd><a href="<?= e($claimSourceUrl) ?>" target="_blank" rel="noopener">Quelle öffnen</a></dd></div>
+                                <?php endif; ?>
+                            </dl>
+                        </section>
+                    <?php endforeach; ?>
                 </div>
-                <?php if ($claim['problem_description']): ?>
-                    <hr>
-                    <div class="text-muted small mb-1">Problembeschreibung</div>
-                    <div><?= nl2br(e($claim['problem_description'])) ?></div>
+
+                <?php if ($claimOverviewNotes): ?>
+                    <dl class="claimview-overview-notes claimview-compact-list mb-0">
+                        <?php foreach ($claimOverviewNotes as $label => $value): ?>
+                            <div><dt><?= e($label) ?></dt><dd><?= nl2br(e((string)$value)) ?></dd></div>
+                        <?php endforeach; ?>
+                    </dl>
                 <?php endif; ?>
             </div>
         </div>
@@ -809,49 +712,18 @@ require __DIR__ . '/header.php';
 </div>
 
 
-<?php if ($claimViewCanSeeAnalytics && $qmFieldsEnabled): ?>
+<?php require __DIR__ . '/includes/8d_claim_detail_panel.php'; ?>
+
+<?php if ($qmFieldsEnabled): ?>
 <div class="row g-4 mb-4">
-    <div class="col-xl-5">
-        <div class="card h-100 qm-card">
-            <div class="card-header bg-white fw-bold d-flex justify-content-between align-items-center gap-2">
-                <span>QM-Klassifizierung</span>
+    <div class="col-12">
+        <div class="card h-100 qm-card claimview-reveal-target">
+            <div class="card-header bg-white fw-bold d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <span class="claimview-section-title">Ähnliche Berichte / mögliche Wiederholfehler <span class="text-muted fw-normal">(letzte 90 Tage)</span><?= claim_view_info('Wiederholfehler', 'Vergleicht den aktuellen Fall mit jüngeren Reklamationen und zeigt fachlich ähnliche Fälle. Die Anzeige ist ein Hinweis für die Prüfung und kein automatischer Beweis für dieselbe Ursache.') ?></span>
                 <?= qm_repeat_badge($qmRepeatLevel) ?>
             </div>
-            <div class="card-body">
-                <div class="row g-3">
-                    <div class="col-md-6">
-                        <div class="text-muted small">Fehlerkategorie</div>
-                        <strong><?= e($qmClaimLabels['error_category'] ?? '-') ?></strong>
-                    </div>
-                    <div class="col-md-6">
-                        <div class="text-muted small">Fehlerbild</div>
-                        <strong><?= e($qmClaimLabels['error_pattern'] ?? '-') ?></strong>
-                    </div>
-                    <div class="col-md-6">
-                        <div class="text-muted small">Prozessbereich</div>
-                        <strong><?= e($qmClaimLabels['process_area'] ?? '-') ?></strong>
-                    </div>
-                    <div class="col-md-6">
-                        <div class="text-muted small">Ursachenkategorie</div>
-                        <strong><?= e($qmClaimLabels['root_cause_category'] ?? '-') ?></strong>
-                    </div>
-                </div>
-
-                <hr>
-                <div class="small text-muted">
-                    <?= e(qm_effectiveness_hint($qmSimilarClaims)) ?>
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <div class="col-xl-7">
-        <div class="card h-100 qm-card">
-            <div class="card-header bg-white fw-bold">
-                Ähnliche Berichte / mögliche Wiederholfehler <span class="text-muted fw-normal">(letzte 90 Tage)</span>
-            </div>
             <div class="table-responsive">
-                <table class="table table-hover align-middle mb-0">
+                <table class="table table-hover align-middle mb-0 claimview-similar-table">
                     <thead class="table-light">
                     <tr>
                         <th>Reklamation</th>
@@ -888,10 +760,11 @@ require __DIR__ . '/header.php';
                     </tbody>
                 </table>
             </div>
+            <div class="card-footer bg-white small text-muted"><?= e(qm_effectiveness_hint($qmSimilarClaims)) ?></div>
         </div>
     </div>
 </div>
-<?php elseif ($claimViewCanSeeAnalytics && is_admin()): ?>
+<?php elseif (is_admin()): ?>
 <div class="alert alert-warning">
     QM-Wiederholfehler-Erkennung ist noch nicht aktiv. Bitte die SQL-Migration ausführen.
 </div>
@@ -910,7 +783,7 @@ require __DIR__ . '/header.php';
 
             <div class="modal-header">
                 <div>
-                    <h5 class="modal-title">Stammdaten bearbeiten</h5>
+                    <h5 class="modal-title">Reklamation bearbeiten</h5>
                     <div class="small text-muted">Änderungen werden in der Historie protokolliert.</div>
                 </div>
                 <button type="button" class="btn-close" data-claim-meta-close aria-label="Schließen"></button>
@@ -956,8 +829,8 @@ require __DIR__ . '/header.php';
                         </div>
 
                         <div class="col-md-3">
-                            <label class="form-label">Verantwortlich</label>
-                            <select name="responsible_user_id" class="form-select">
+                            <label for="claimMetaResponsible" class="form-label">Verantwortlich</label>
+                            <select id="claimMetaResponsible" name="responsible_user_id" class="form-select">
                                 <option value="">Nicht zugewiesen</option>
                                 <?php foreach ($users as $u): ?>
                                     <option value="<?= (int)$u['id'] ?>" <?= (int)($claim['responsible_user_id'] ?? 0) === (int)$u['id'] ? 'selected' : '' ?>>
@@ -972,7 +845,18 @@ require __DIR__ . '/header.php';
 
                 <div class="claim-meta-edit-section">
                     <div class="claim-meta-edit-title">Artikel / Bezug</div>
-                    <div class="row g-3">
+                    <?php if ($ext): ?>
+                    <div class="mb-3">
+                        <div class="claimview-section-title mb-2"><label class="form-label mb-0" for="claimMetaReferenceType">Bezug des Vorfalls</label><?= claim_view_info(...$eightdFieldHelp['case_reference_type']) ?></div>
+                        <select name="case_reference_type" id="claimMetaReferenceType" class="form-select" data-original="<?= e($ext['case_reference_type']) ?>">
+                            <option value="incident" <?= $ext['case_reference_type']==='incident'?'selected':'' ?>>Vorfall ohne Artikelbezug</option>
+                            <option value="article" <?= $ext['case_reference_type']==='article'?'selected':'' ?>>Vorfall mit Artikelbezug</option>
+                            <option value="service" <?= $ext['case_reference_type']==='service'?'selected':'' ?>>Dienstleistung</option>
+                        </select>
+                        <div class="form-text">Ein Wechsel auf „ohne Artikelbezug“ entfernt die bisherigen Artikeldaten nach Bestätigung.</div>
+                    </div>
+                    <?php endif; ?>
+                    <div class="row g-3" id="claimMetaArticleFields">
                         <div class="col-md-4">
                             <label class="form-label">Artikelnummer</label>
                             <input name="article_number" class="form-control" maxlength="120" value="<?= e($claim['article_number'] ?: '') ?>">
@@ -992,6 +876,16 @@ require __DIR__ . '/header.php';
                             <label class="form-label">Lieferdatum</label>
                             <input type="date" name="delivery_date" class="form-control" value="<?= e($claim['delivery_date'] ?: '') ?>">
                         </div>
+                        <?php if ($ext): ?>
+                        <div class="col-md-4">
+                            <div class="claimview-section-title mb-2"><label class="form-label mb-0" for="claimMetaArticleReference">Charge / Referenz</label><?= claim_view_info(...$eightdFieldHelp['article_reference']) ?></div>
+                            <input id="claimMetaArticleReference" name="article_reference" class="form-control" maxlength="120" value="<?= e((string)($ext['article_reference'] ?? '')) ?>">
+                        </div>
+                        <div class="col-md-4">
+                            <div class="claimview-section-title mb-2"><label class="form-label mb-0" for="claimMetaDeliveryNote">Lieferschein</label><?= claim_view_info(...$eightdFieldHelp['delivery_note']) ?></div>
+                            <input id="claimMetaDeliveryNote" name="delivery_note" class="form-control" maxlength="120" value="<?= e((string)($ext['delivery_note'] ?? '')) ?>">
+                        </div>
+                        <?php endif; ?>
                     </div>
                 </div>
 
@@ -1036,11 +930,11 @@ require __DIR__ . '/header.php';
 
                 <div class="claim-meta-edit-section">
                     <div class="claim-meta-edit-title">Problembeschreibung</div>
-                    <textarea name="problem_description" rows="6" class="form-control" placeholder="Problem / Vorfall beschreiben..."><?= e($claim['problem_description'] ?: '') ?></textarea>
+                    <textarea id="claimMetaProblemDescription" name="problem_description" rows="6" class="form-control" <?= $ext ? 'required maxlength="20000"' : '' ?> placeholder="Problem / Vorfall beschreiben..."><?= e($claim['problem_description'] ?: '') ?></textarea>
                 </div>
 
 
-                <?php if ($claimViewCanSeeAnalytics && $qmFieldsEnabled): ?>
+                <?php if ($qmFieldsEnabled && !$ext): ?>
                     <div class="claim-meta-edit-section">
                         <div class="claim-meta-edit-title">QM-Klassifizierung</div>
                         <div class="row g-3">
@@ -1064,7 +958,7 @@ require __DIR__ . '/header.php';
                             </div>
                             <div class="col-md-3">
                                 <label class="form-label">Ursachenkategorie</label>
-                                <select name="root_cause_category" class="form-select">
+                                    <select id="claimMetaLegacyCause" name="root_cause_category" class="form-select">
                                     <?= qm_select_options(qm_root_cause_category_options(), $claim['root_cause_category'] ?? '') ?>
                                 </select>
                             </div>
@@ -1074,9 +968,16 @@ require __DIR__ . '/header.php';
                         </div>
                     </div>
                 <?php endif; ?>
+                <?php if ($ext): ?>
+                    <?php if (is_file(__DIR__ . '/includes/8d_claim_detail_fields.php')): ?>
+                        <?php require __DIR__ . '/includes/8d_claim_detail_fields.php'; ?>
+                    <?php else: ?>
+                        <p class="small text-muted">Erweiterte Vorfalldaten und QM-Klassifizierung bitte über „Fachliche Angaben bearbeiten“ in der Detailansicht ändern.</p>
+                    <?php endif; ?>
+                <?php endif; ?>
 
                 <?php if ($allClaimGroups): ?>
-                    <div class="claim-meta-edit-section">
+                    <div class="claim-meta-edit-section" id="claimMetaGroups" tabindex="-1">
                         <div class="claim-meta-edit-title">Gruppen</div>
                         <div class="claim-meta-group-grid">
                             <?php foreach ($allClaimGroups as $group): ?>
@@ -1111,7 +1012,7 @@ require __DIR__ . '/header.php';
 
             <div class="modal-footer">
                 <button type="button" class="btn btn-outline-secondary" data-claim-meta-close>Abbrechen</button>
-                <button class="btn btn-primary">Stammdaten speichern</button>
+                <button class="btn btn-primary">Änderungen speichern</button>
             </div>
         </form>
     </div>
@@ -1119,41 +1020,15 @@ require __DIR__ . '/header.php';
 <?php endif; ?>
 
 
-<div class="card mb-4">
-    <div class="card-header bg-white fw-bold">8D-Schritte</div>
+<div class="card mb-4 claimview-card claimview-reveal-target">
+    <div class="card-header bg-white fw-bold"><span class="claimview-section-title">8D-Schritte<?= claim_view_info('D1–D8', 'Jeder Abschnitt dokumentiert einen Schritt des 8D-Prozesses. Der aktuelle Schritt ist blau markiert; abgeschlossene Schritte bleiben dunkel und klar abgegrenzt.') ?></span></div>
     <div class="accordion accordion-flush" id="stepsAccordion">
         <?php foreach ($steps as $index => $step): ?>
             <?php
                 $stepStatusClass = 'is-step-' . preg_replace('/[^a-z0-9_-]/i', '', (string)$step['status']);
                 $isCurrentAccordion = $index === $currentStepIndex;
                 $isInitiallyOpen = $isCurrentAccordion;
-
-                /*
-                 * Nach dem Abschluss dieses Schrittes soll der nächste noch
-                 * offene D-Schritt geöffnet werden. Bereits erledigte Schritte
-                 * werden dabei übersprungen.
-                 */
-                $nextOpenStepKey = '';
-
-                for ($nextIndex = $index + 1, $stepTotal = count($steps); $nextIndex < $stepTotal; $nextIndex++) {
-                    if ((string)($steps[$nextIndex]['status'] ?? '') !== 'done') {
-                        $nextOpenStepKey = (string)($steps[$nextIndex]['step_key'] ?? '');
-                        break;
-                    }
-                }
-
-                if ($nextOpenStepKey === '') {
-                    foreach ($steps as $candidateIndex => $candidateStep) {
-                        if ($candidateIndex === $index) {
-                            continue;
-                        }
-
-                        if ((string)($candidateStep['status'] ?? '') !== 'done') {
-                            $nextOpenStepKey = (string)($candidateStep['step_key'] ?? '');
-                            break;
-                        }
-                    }
-                }
+                $stepTone = $step['status'] === 'done' ? 'dark' : (($isCurrentAccordion || $step['status'] === 'in_progress') ? 'blue' : 'neutral');
 
                 if ($step['status'] === 'done') {
                     $stepHeaderIcon = '✅';
@@ -1169,7 +1044,7 @@ require __DIR__ . '/header.php';
                     $stepHeaderIconTitle = 'Offen';
                 }
             ?>
-            <div class="accordion-item claim-step-item <?= e($stepStatusClass) ?> <?= $isInitiallyOpen ? 'is-open' : '' ?> <?= $isCurrentAccordion ? 'is-current-step' : '' ?>" id="accordionItem<?= e($step['step_key']) ?>">
+            <div class="accordion-item claim-step-item claimview-step-<?= e($stepTone) ?> claimview-reveal-target <?= e($stepStatusClass) ?> <?= $isInitiallyOpen ? 'is-open' : '' ?> <?= $isCurrentAccordion ? 'is-current-step' : '' ?>" id="accordionItem<?= e($step['step_key']) ?>">
                 <h2 class="accordion-header">
                     <button class="accordion-button <?= $isInitiallyOpen ? '' : 'collapsed' ?>" type="button" data-bs-toggle="collapse" data-bs-target="#step<?= e($step['step_key']) ?>">
                         <span class="step-header-icon <?= e($stepHeaderIconClass) ?>" title="<?= e($stepHeaderIconTitle) ?>" aria-hidden="true"><?= $stepHeaderIcon ?></span>
@@ -1182,25 +1057,95 @@ require __DIR__ . '/header.php';
                     <div class="accordion-body">
                         <p class="text-muted mb-3"><?= e($step['description']) ?></p>
 
+                        <?php if ($step['step_key'] === 'D1'): ?>
+                            <section class="claimview-step-context mb-3">
+                                <h3 class="h6 fw-bold mb-2">Team zusammenstellen und Zuständigkeiten klären</h3>
+                                <dl class="claimview-compact-list mb-2">
+                                    <div>
+                                        <dt>Verantwortlich für die Reklamation</dt>
+                                        <dd><?= e($claim['responsible_name'] ?: 'Noch nicht zugewiesen') ?></dd>
+                                    </div>
+                                    <div>
+                                        <dt>Zugeordnete Gruppen<?= claim_view_info('Zugeordnete Gruppen', 'Die Gruppen steuern Sichtbarkeit und Benachrichtigungen. Die Mitglieder und Rollen des 8D-Teams hältst du in der Teamdokumentation fest.') ?></dt>
+                                        <dd class="d-flex flex-wrap gap-1">
+                                            <?php foreach ($claimGroups as $group): ?><?= claim_group_badge($group) ?><?php endforeach; ?>
+                                            <?php if (!$claimGroups): ?><span class="text-muted">Noch keine Gruppen zugeordnet.</span><?php endif; ?>
+                                        </dd>
+                                    </div>
+                                </dl>
+                                <?php if (can_edit()): ?>
+                                    <div class="d-flex flex-wrap gap-2 no-print">
+                                        <button type="button" class="btn btn-sm btn-outline-secondary" data-claim-meta-open="claimMetaResponsible">Zuständigkeit bearbeiten</button>
+                                        <?php if ($allClaimGroups): ?>
+                                            <button type="button" class="btn btn-sm btn-outline-secondary" data-claim-meta-open="claimMetaGroups">Gruppen bearbeiten</button>
+                                        <?php endif; ?>
+                                    </div>
+                                <?php endif; ?>
+                            </section>
+                        <?php endif; ?>
+                        <?php $context = $claimStepContext[$step['step_key']] ?? null; ?>
+                        <?php if ($context && ($context['fields'] || $context['notes'] || (can_edit() && $context['editTarget'] !== ''))): ?>
+                            <?php claim_view_render_step_context($context); ?>
+                        <?php endif; ?>
+
                         <?php if (can_edit()): ?>
-                            <?php
-                                $stepSaveFormId = 'stepSaveForm' . preg_replace('/[^A-Za-z0-9_-]/', '', (string)$step['step_key']);
-                                $stepDraftKey = 'claim-step-content-' . (int)$claim['id'] . '-' . (string)$step['step_key'];
-                            ?>
-                            <div class="mb-3">
-                                <label class="form-label">Inhalt / Dokumentation</label>
-                                <textarea
-                                    name="content"
-                                    rows="7"
-                                    class="form-control js-step-content-draft"
-                                    form="<?= e($stepSaveFormId) ?>"
-                                    data-draft-key="<?= e($stepDraftKey) ?>"
-                                    placeholder="Dokumentation für <?= e($step['step_key']) ?> eintragen..."
-                                ><?= e($step['content']) ?></textarea>
-                                <div class="form-text">
-                                    Fotos und Nachweise kannst du anschließend hochladen. Dein noch nicht gespeicherter Text bleibt dabei im Browser erhalten.
+                            <form method="post" action="claim_step_save.php" enctype="multipart/form-data" class="mb-3 claim-step-edit-form" data-step-edit-form>
+                                <?= csrf_field() ?>
+                                <input type="hidden" name="claim_id" value="<?= (int)$claim['id'] ?>">
+                                <input type="hidden" name="step_key" value="<?= e($step['step_key']) ?>">
+                                <div class="mb-3">
+                                    <label class="form-label claimview-section-title" for="stepContent<?= e($step['step_key']) ?>"><?= $step['step_key'] === 'D1' ? '8D-Team und Rollen dokumentieren' : 'Inhalt / Dokumentation' ?><?= claim_view_info('Dokumentation', 'Hier wird das fachliche Ergebnis des jeweiligen D-Schritts festgehalten. Die Dokumentation bleibt direkt diesem Schritt zugeordnet.') ?></label>
+                                    <?php if ($step['step_key'] === 'D1'): ?>
+                                        <p class="small text-muted mb-2">Halte fest, wer das Team leitet, wer mitarbeitet und welche Aufgabe jede Person übernimmt.</p>
+                                    <?php endif; ?>
+                                    <textarea id="stepContent<?= e($step['step_key']) ?>" name="content" rows="7" class="form-control" placeholder="Dokumentation für <?= e($step['step_key']) ?> eintragen..."><?= e($step['content']) ?></textarea>
                                 </div>
-                            </div>
+
+                                <?php if ($fileMetaEnabled): ?>
+                                    <div class="claim-step-pending-files mb-3" data-step-pending-files>
+                                        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+                                            <div>
+                                                <div class="form-label claimview-section-title mb-1">Fotos / Nachweise hinzufügen<?= claim_view_info('Vorschau vor dem Speichern', 'Ausgewählte Bilder werden zunächst nur lokal als Vorschau angezeigt. Erst wenn du den D-Schritt speicherst, werden Dokumentation, Status und Dateien gemeinsam gespeichert. So geht eingegebener Text beim Auswählen eines Bildes nicht verloren.') ?></div>
+                                                <div class="small text-muted">Noch nicht gespeichert · Bilder werden zuerst nur als Vorschau angezeigt.</div>
+                                            </div>
+                                            <span class="badge rounded-pill text-bg-light border" data-step-pending-count>0 ausgewählt</span>
+                                        </div>
+                                        <div class="row g-2 align-items-end">
+                                            <div class="col-lg-5">
+                                                <label class="form-label small">Foto / Datei auswählen</label>
+                                                <input type="file" name="step_files[]" class="form-control form-control-sm" multiple data-step-file-input accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.txt">
+                                            </div>
+                                            <div class="col-lg-3">
+                                                <label class="form-label small">Kategorie</label>
+                                                <select name="file_category" class="form-select form-select-sm">
+                                                    <?php foreach (file_category_options() as $value => $label): ?>
+                                                        <option value="<?= e($value) ?>"><?= e($label) ?></option>
+                                                    <?php endforeach; ?>
+                                                </select>
+                                            </div>
+                                            <div class="col-lg-4">
+                                                <label class="form-label small">Beschreibung <span class="text-muted">(optional)</span></label>
+                                                <input name="file_caption" class="form-control form-control-sm" maxlength="2000" placeholder="Beschreibung für die ausgewählten Dateien">
+                                            </div>
+                                        </div>
+                                        <div class="claim-step-preview-grid mt-3" data-step-file-preview hidden></div>
+                                    </div>
+                                <?php endif; ?>
+
+                                <div class="row g-2 align-items-end">
+                                    <div class="col-md-4">
+                                        <label class="form-label">Status</label>
+                                        <select name="status" class="form-select">
+                                            <option value="open" <?= $step['status'] === 'open' ? 'selected' : '' ?>>Offen</option>
+                                            <option value="in_progress" <?= $step['status'] === 'in_progress' ? 'selected' : '' ?>>In Bearbeitung</option>
+                                            <option value="done" <?= $step['status'] === 'done' ? 'selected' : '' ?>>Erledigt</option>
+                                        </select>
+                                    </div>
+                                    <div class="col-md-8 d-flex gap-2">
+                                        <button class="btn btn-primary" type="submit">D-Schritt speichern</button>
+                                    </div>
+                                </div>
+                            </form>
                         <?php else: ?>
                             <div class="border rounded p-3 bg-light"><?= nl2br(e($step['content'] ?: 'Noch kein Inhalt.')) ?></div>
                         <?php endif; ?>
@@ -1215,75 +1160,15 @@ require __DIR__ . '/header.php';
                         <div class="step-file-section mb-4">
                             <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
                                 <div>
-                                    <h3 class="h6 fw-bold mb-1">Fotos & Nachweise zu <?= e($step['step_key']) ?></h3>
+                                    <h3 class="h6 fw-bold mb-1 claimview-section-title">Fotos & Nachweise zu <?= e($step['step_key']) ?><?= claim_view_info('Fotos & Nachweise', 'Dateien, die einem D-Schritt zugeordnet werden, erscheinen direkt hier und nicht nur in der allgemeinen Dateiliste.') ?></h3>
                                     <div class="small text-muted">Alles, was diesem D-Schritt zugeordnet ist, wird direkt hier angezeigt.</div>
                                 </div>
                                 <span class="badge bg-light text-dark"><?= $currentStepFileCount ?> Dateien</span>
                             </div>
 
                             <?php if (can_edit() && $fileMetaEnabled): ?>
-                                <form
-                                    method="post"
-                                    action="upload_file.php"
-                                    enctype="multipart/form-data"
-                                    class="step-upload-form row g-2 align-items-end mb-2 js-step-file-stage-form"
-                                    data-claim-id="<?= (int)$claim['id'] ?>"
-                                    data-step-key="<?= e((string)$step['step_key']) ?>"
-                                >
-                                    <?= csrf_field() ?>
-                                    <input type="hidden" name="claim_id" value="<?= (int)$claim['id'] ?>">
-                                    <input type="hidden" name="step_key" value="<?= e($step['step_key']) ?>">
-
-                                    <div class="col-lg-4">
-                                        <label class="form-label small">Foto / Datei</label>
-                                        <input
-                                            type="file"
-                                            name="file"
-                                            class="form-control form-control-sm js-step-file-input"
-                                            multiple
-                                            required
-                                        >
-                                    </div>
-
-                                    <div class="col-lg-3">
-                                        <label class="form-label small">Kategorie</label>
-                                        <select name="category" class="form-select form-select-sm">
-                                            <?php foreach (file_category_options() as $value => $label): ?>
-                                                <option value="<?= e($value) ?>"><?= e($label) ?></option>
-                                            <?php endforeach; ?>
-                                        </select>
-                                    </div>
-
-                                    <div class="col-lg-3">
-                                        <label class="form-label small">Beschreibung</label>
-                                        <input name="caption" class="form-control form-control-sm" placeholder="Kurzbeschreibung">
-                                    </div>
-
-                                    <div class="col-lg-2 d-grid">
-                                        <button class="btn btn-sm btn-outline-primary">
-                                            Datei vormerken
-                                        </button>
-                                    </div>
-                                </form>
-
-                                <div class="step-upload-hint">
-                                    Die Datei wird zunächst nur <strong>lokal vorgemerkt</strong>.
-                                    Der echte Upload erfolgt gemeinsam mit „D-Schritt speichern“.
-                                </div>
-
-                                <div
-                                    class="step-staged-files d-none js-step-staged-files"
-                                    data-step-key="<?= e((string)$step['step_key']) ?>"
-                                >
-                                    <div class="step-staged-files-head">
-                                        <div class="step-staged-files-title">
-                                            Vorgemerkte Dateien
-                                        </div>
-                                        <span class="badge bg-primary-subtle text-primary-emphasis js-step-staged-count">
-                                            0
-                                        </span>
-                                    </div>
-                                    <div class="step-staged-file-list js-step-staged-list"></div>
+                                <div class="claim-step-upload-saved-note small text-muted mb-3">
+                                    Neue Fotos und Dateien werden oben zusammen mit dem D-Schritt gespeichert.
                                 </div>
                             <?php elseif (can_edit() && !$fileMetaEnabled && is_admin()): ?>
                                 <div class="alert alert-warning small mb-3">
@@ -1296,8 +1181,8 @@ require __DIR__ . '/header.php';
                                 <div class="photo-grid step-photo-grid mb-3">
                                     <?php foreach ($currentStepImages as $file): ?>
                                         <div class="photo-card">
-                                            <a href="file_download.php?id=<?= (int)$file['id'] ?>" target="_blank" class="photo-thumb-link">
-                                                <img src="file_download.php?id=<?= (int)$file['id'] ?>" alt="<?= e($file['original_name']) ?>" class="photo-thumb">
+                                            <a href="<?= e(qm8d_doc_url($file)) ?>" target="_blank" class="photo-thumb-link">
+                                                <img src="<?= e(qm8d_doc_url($file)) ?>" alt="<?= e($file['original_name']) ?>" class="photo-thumb">
                                             </a>
                                             <div class="photo-card-body">
                                                 <div class="d-flex flex-wrap gap-1 mb-2">
@@ -1318,7 +1203,7 @@ require __DIR__ . '/header.php';
                             <?php if ($currentStepOtherFiles): ?>
                                 <div class="list-group step-file-list mb-3">
                                     <?php foreach ($currentStepOtherFiles as $file): ?>
-                                        <a class="list-group-item list-group-item-action" href="file_download.php?id=<?= (int)$file['id'] ?>" target="_blank">
+                                        <a class="list-group-item list-group-item-action" href="<?= e(qm8d_doc_url($file)) ?>" target="_blank">
                                             <div class="d-flex flex-wrap gap-1 mb-1">
                                                 <?= file_step_badge($file['step_key'] ?? null) ?>
                                                 <?= file_category_badge($file['category'] ?? 'other') ?>
@@ -1339,117 +1224,34 @@ require __DIR__ . '/header.php';
                         </div>
 
                         <hr>
-                        <div class="mb-3">
-                            <h3 class="h6 fw-bold mb-1">
-                                Zusätzliche Aufgabe an Mitarbeiter vergeben
-                            </h3>
-                            <div class="small text-muted">
-                                Nur verwenden, wenn du bei <?= e($step['step_key']) ?> Unterstützung,
-                                eine Prüfung oder eine Rückmeldung von einer anderen Person benötigst.
-                                Du selbst bist hier bewusst nicht auswählbar.
-                            </div>
-                        </div>
-
-                        <?php if (can_edit() && $usersForActionAssignment): ?>
+                        <h3 class="h6 fw-bold claimview-section-title">Maßnahme zu <?= e($step['step_key']) ?> hinzufügen<?= claim_view_info('Maßnahme anlegen', 'Eine Maßnahme wird direkt diesem D-Schritt zugeordnet. Die Frist wird zunächst aus dem Bearbeitungszeitraum der Reklamationspriorität vorbelegt und kann angepasst werden.') ?></h3>
+                        <?php if (can_edit()): ?>
                             <form method="post" action="action_store.php" class="row g-2">
                                 <?= csrf_field() ?>
                                 <input type="hidden" name="claim_id" value="<?= (int)$claim['id'] ?>">
                                 <input type="hidden" name="step_key" value="<?= e($step['step_key']) ?>">
-
                                 <div class="col-md-3">
-                                    <label class="form-label small">Aufgabe</label>
-                                    <input
-                                        name="title"
-                                        class="form-control"
-                                        placeholder="Was soll erledigt werden?"
-                                        required
-                                    >
+                                    <input name="title" class="form-control" placeholder="Maßnahme" required>
                                 </div>
-
                                 <div class="col-md-3">
-                                    <label class="form-label small">Beschreibung</label>
-                                    <input
-                                        name="description"
-                                        class="form-control"
-                                        placeholder="Hinweise oder Hintergrund"
-                                    >
+                                    <input name="description" class="form-control" placeholder="Beschreibung">
                                 </div>
-
                                 <div class="col-md-2">
-                                    <label class="form-label small">Mitarbeiter</label>
-                                    <select name="responsible_user_id" class="form-select" required>
-                                        <option value="">Bitte auswählen</option>
-                                        <?php foreach ($usersForActionAssignment as $u): ?>
-                                            <option value="<?= (int)$u['id'] ?>">
-                                                <?= e($u['name']) ?>
-                                            </option>
+                                    <select name="responsible_user_id" class="form-select">
+                                        <option value="">Verantwortlich</option>
+                                        <?php foreach ($users as $u): ?>
+                                            <option value="<?= (int)$u['id'] ?>"><?= e($u['name']) ?></option>
                                         <?php endforeach; ?>
                                     </select>
                                 </div>
-
                                 <div class="col-md-2">
-                                    <label class="form-label small">Frist</label>
-                                    <input
-                                        type="date"
-                                        name="due_date"
-                                        class="form-control"
-                                        value="<?= e($defaultActionDueDate) ?>"
-                                    >
+                                    <input type="date" name="due_date" class="form-control" value="<?= e($defaultActionDueDate) ?>">
                                     <div class="form-text">Standard: <?= e($claimProcessingLabel) ?></div>
                                 </div>
-
-                                <div class="col-md-2 d-grid align-self-end">
-                                    <button class="btn btn-outline-primary">
-                                        Aufgabe vergeben
-                                    </button>
+                                <div class="col-md-2 d-grid">
+                                    <button class="btn btn-outline-primary">Hinzufügen</button>
                                 </div>
                             </form>
-                        <?php elseif (can_edit()): ?>
-                            <div class="d-flex justify-content-center">
-                                <div class="action-assignment-empty-note text-center">
-                                    Für diesen Standort ist aktuell kein anderer Mitarbeiter auswählbar.
-                                </div>
-                            </div>
-                        <?php endif; ?>
-
-                        <?php if (can_edit()): ?>
-                            <div class="step-final-save mt-4 pt-3 border-top">
-                                <form
-                                    method="post"
-                                    action="claim_step_save.php"
-                                    id="<?= e($stepSaveFormId) ?>"
-                                    class="row g-3 align-items-center js-step-final-save-form"
-                                    data-draft-key="<?= e($stepDraftKey) ?>"
-                                    data-claim-id="<?= (int)$claim['id'] ?>"
-                                    data-current-step-key="<?= e((string)$step['step_key']) ?>"
-                                    data-next-step-key="<?= e($nextOpenStepKey) ?>"
-                                    data-is-final-step="<?= (string)$step['step_key'] === 'D8' ? '1' : '0' ?>"
-                                    data-claim-closed="<?= (string)$claim['status'] === 'closed' ? '1' : '0' ?>"
-                                >
-                                    <?= csrf_field() ?>
-                                    <input type="hidden" name="claim_id" value="<?= (int)$claim['id'] ?>">
-                                    <input type="hidden" name="step_key" value="<?= e($step['step_key']) ?>">
-                                    <input type="hidden" name="status" value="done">
-
-                                    <div class="col-md">
-                                        <div class="fw-bold">
-                                            <?= e($step['step_key']) ?> abschließen
-                                        </div>
-                                        <div class="small text-muted">
-                                            Mit dem Speichern wird dieser D-Schritt automatisch als erledigt markiert
-                                            und der nächste offene D-Schritt geöffnet.
-                                        </div>
-                                    </div>
-
-                                    <div class="col-md-auto d-grid">
-                                        <button class="btn btn-primary px-4">
-                                            <?= $step['status'] === 'done'
-                                                ? 'Änderungen speichern'
-                                                : 'D-Schritt speichern & erledigen' ?>
-                                        </button>
-                                    </div>
-                                </form>
-                            </div>
                         <?php endif; ?>
                     </div>
                 </div>
@@ -1458,24 +1260,21 @@ require __DIR__ . '/header.php';
     </div>
 </div>
 
-<?php if ($actionGroups): ?>
-<div id="actions" class="mb-4">
-    <?php foreach ($actionGroups as $actionGroup): ?>
-        <div class="card mb-4">
+<div id="actions" class="mb-4 claimview-reveal-target">
+        <div class="card">
             <div class="card-header bg-white d-flex flex-column flex-lg-row justify-content-between gap-2 align-items-lg-center">
                 <div>
-                    <div class="fw-bold"><?= e((string)$actionGroup['title']) ?></div>
+                    <div class="fw-bold claimview-section-title"><?= $claimViewCanSeeAllActions ? 'Maßnahmen' : 'Meine Maßnahmen in dieser Reklamation' ?><?= claim_view_info('Maßnahmen & Ampel', 'Jede Maßnahme hat eine vollständige farbliche Außenkante. Rot = kritisch bzw. überfällig, Gelb = erhöhte Aufmerksamkeit, Dunkel = aktuell unkritisch oder abgeschlossen. Die Frist übernimmt dieselbe Farbe.') ?></div>
                     <div class="small text-muted">
-                        <?= e((string)$actionGroup['description']) ?>
-                        Bearbeitungszeitraum nach Priorität:
-                        <?= e(priority_label($claimPriority)) ?> = <?= e($claimProcessingLabel) ?>.
+                        <?php if ($claimViewCanSeeAllActions): ?>
+                            Alle Maßnahmen dieser Reklamation. Bearbeitungszeitraum nach Priorität: <?= e(priority_label($claimPriority)) ?> = <?= e($claimProcessingLabel) ?>.
+                        <?php else: ?>
+                            Du siehst hier nur Maßnahmen, die dir persönlich zugeordnet sind. Bearbeitungszeitraum nach Priorität: <?= e(priority_label($claimPriority)) ?> = <?= e($claimProcessingLabel) ?>.
+                        <?php endif; ?>
+                        Die Frist neuer Maßnahmen wird automatisch vorbelegt.
                     </div>
                 </div>
-                <?php $actionGroupCount = count($actionGroup['actions']); ?>
-                <span class="badge bg-light text-dark">
-                    <?= $actionGroupCount ?>
-                    Maßnahme<?= $actionGroupCount === 1 ? '' : 'n' ?>
-                </span>
+                <span class="badge bg-light text-dark"><?= count($actions) ?> Maßnahme<?= count($actions) === 1 ? '' : 'n' ?></span>
             </div>
             <div class="table-responsive">
                 <table class="table table-hover align-middle mb-0 action-table">
@@ -1491,8 +1290,9 @@ require __DIR__ . '/header.php';
                     </tr>
                     </thead>
                     <tbody>
-                    <?php foreach ($actionGroup['actions'] as $action): ?>
-                        <tr class="<?= e(action_row_class($action)) ?>">
+                    <?php foreach ($actions as $action): ?>
+                        <?php $actionTone = claim_view_action_tone($action); ?>
+                        <tr class="claimview-action-row claimview-action-<?= e($actionTone) ?>">
                             <td class="text-nowrap"><?= action_traffic_badge($action) ?></td>
                             <td><span class="badge bg-secondary"><?= e($action['step_key']) ?></span></td>
                             <td>
@@ -1572,35 +1372,12 @@ require __DIR__ . '/header.php';
                                                         </div>
                                                         <div class="col-md-4">
                                                             <label class="form-label">Verantwortlich</label>
-                                                            <?php
-                                                                $actionResponsibleId = (int)($action['responsible_user_id'] ?? 0);
-                                                                $actionKeepsCurrentUser = $actionResponsibleId === $claimViewUserId;
-                                                            ?>
-
-                                                            <?php if ($actionKeepsCurrentUser): ?>
-                                                                <input
-                                                                    type="hidden"
-                                                                    name="responsible_user_id"
-                                                                    value="<?= $actionResponsibleId ?>"
-                                                                >
-                                                                <select class="form-select" disabled>
-                                                                    <option selected>
-                                                                        Bestehende Zuordnung bleibt unverändert
-                                                                    </option>
-                                                                </select>
-                                                            <?php else: ?>
-                                                                <select name="responsible_user_id" class="form-select">
-                                                                    <option value="">Nicht zugewiesen</option>
-                                                                    <?php foreach ($usersForActionAssignment as $u): ?>
-                                                                        <option
-                                                                            value="<?= (int)$u['id'] ?>"
-                                                                            <?= $actionResponsibleId === (int)$u['id'] ? 'selected' : '' ?>
-                                                                        >
-                                                                            <?= e($u['name']) ?>
-                                                                        </option>
-                                                                    <?php endforeach; ?>
-                                                                </select>
-                                                            <?php endif; ?>
+                                                            <select name="responsible_user_id" class="form-select">
+                                                                <option value="">Nicht zugewiesen</option>
+                                                                <?php foreach ($users as $u): ?>
+                                                                    <option value="<?= (int)$u['id'] ?>" <?= (int)($action['responsible_user_id'] ?? 0) === (int)$u['id'] ? 'selected' : '' ?>><?= e($u['name']) ?></option>
+                                                                <?php endforeach; ?>
+                                                            </select>
                                                         </div>
                                                         <div class="col-md-4">
                                                             <label class="form-label">Frist</label>
@@ -1628,134 +1405,28 @@ require __DIR__ . '/header.php';
                             </td>
                         </tr>
                     <?php endforeach; ?>
+                    <?php if (!$actions): ?>
+                        <tr>
+                            <td colspan="7" class="text-center text-muted py-4">
+                                <?= $claimViewCanSeeAllActions ? 'Noch keine Maßnahmen.' : 'Keine Maßnahme ist dir in dieser Reklamation zugeordnet.' ?>
+                            </td>
+                        </tr>
+                    <?php endif; ?>
                     </tbody>
                 </table>
             </div>
-                </div>
-    <?php endforeach; ?>
-</div>
-<?php endif; ?>
+        </div>
+    </div>
 
     </div><!-- /.claim-main -->
 
-    <div class="col-12 col-lg-4 claim-side" id="files">
+    <div class="col-12 col-xl-3 claim-side" id="files">
         <div class="claim-side-sticky">
-        <div class="card mb-4">
-            <div class="card-header bg-white d-flex justify-content-between align-items-center">
-                <span class="fw-bold">Allgemeine Fotodokumentation</span>
-                <span class="badge bg-light text-dark"><?= count($generalImageFiles) ?> Bilder</span>
-            </div>
-            <div class="card-body">
-                <?php if (!$fileMetaEnabled && is_admin()): ?>
-                    <div class="alert alert-warning small">
-                        Für D-Schritt, Kategorie und Beschreibung bitte einmal
-                        <a href="run_photo_analytics_migration.php">die Fotodoku-Migration</a> ausführen.
-                    </div>
-                <?php endif; ?>
+        <?php require __DIR__.'/includes/8d_document_panel.php'; ?>
 
-                <?php if ($assignedImageCount > 0 || $assignedOtherFileCount > 0): ?>
-                    <div class="alert alert-info small">
-                        <?= (int)$assignedImageCount ?> Bilder und <?= (int)$assignedOtherFileCount ?> Dateien sind D1–D8 zugeordnet und werden direkt im jeweiligen Accordion angezeigt.
-                    </div>
-                <?php endif; ?>
-
-                <?php if (can_edit()): ?>
-                    <form method="post" action="upload_file.php" enctype="multipart/form-data" class="mb-4 upload-photo-form">
-                        <?= csrf_field() ?>
-                        <input type="hidden" name="claim_id" value="<?= (int)$claim['id'] ?>">
-                        <div class="mb-2">
-                            <label class="form-label">Datei / Foto</label>
-                            <input type="file" name="file" class="form-control" required>
-                        </div>
-                        <?php if ($fileMetaEnabled): ?>
-                            <div class="row g-2">
-                                <div class="col-md-6">
-                                    <label class="form-label">D-Schritt</label>
-                                    <select name="step_key" class="form-select">
-                                        <option value="">Allgemein</option>
-                                        <?php foreach (claim_step_definitions() as $stepKey => $def): ?>
-                                            <option value="<?= e($stepKey) ?>"><?= e($stepKey) ?> · <?= e($def['title']) ?></option>
-                                        <?php endforeach; ?>
-                                    </select>
-                                </div>
-                                <div class="col-md-6">
-                                    <label class="form-label">Kategorie</label>
-                                    <select name="category" class="form-select">
-                                        <?php foreach (file_category_options() as $value => $label): ?>
-                                            <option value="<?= e($value) ?>"><?= e($label) ?></option>
-                                        <?php endforeach; ?>
-                                    </select>
-                                </div>
-                            </div>
-                            <div class="mt-2">
-                                <label class="form-label">Beschreibung</label>
-                                <textarea name="caption" rows="2" class="form-control" placeholder="Was sieht man auf dem Foto / Nachweis?"></textarea>
-                            </div>
-                        <?php endif; ?>
-                        <div class="d-grid mt-3">
-                            <button class="btn btn-outline-primary">Hochladen</button>
-                        </div>
-                        <div class="form-text">Erlaubt: jpg, png, webp, pdf, docx, xlsx, txt. Max. je nach PHP-Serverlimit.</div>
-                    </form>
-                <?php endif; ?>
-
-                <?php if ($generalImageFiles): ?>
-                    <div class="photo-grid">
-                        <?php foreach ($generalImageFiles as $file): ?>
-                            <div class="photo-card">
-                                <a href="file_download.php?id=<?= (int)$file['id'] ?>" target="_blank" class="photo-thumb-link">
-                                    <img src="file_download.php?id=<?= (int)$file['id'] ?>" alt="<?= e($file['original_name']) ?>" class="photo-thumb">
-                                </a>
-                                <div class="photo-card-body">
-                                    <div class="d-flex flex-wrap gap-1 mb-2">
-                                        <?= file_step_badge($file['step_key'] ?? null) ?>
-                                        <?= file_category_badge($file['category'] ?? 'other') ?>
-                                    </div>
-                                    <div class="fw-bold small text-truncate" title="<?= e($file['original_name']) ?>"><?= e($file['original_name']) ?></div>
-                                    <?php if (!empty($file['caption'])): ?>
-                                        <div class="small text-muted mt-1"><?= nl2br(e((string)$file['caption'])) ?></div>
-                                    <?php endif; ?>
-                                    <div class="small text-muted mt-2"><?= e($file['uploaded_by_name'] ?? '-') ?> · <?= e(substr((string)$file['created_at'], 0, 16)) ?></div>
-                                </div>
-                            </div>
-                        <?php endforeach; ?>
-                    </div>
-                <?php else: ?>
-                    <div class="text-muted border rounded p-3 bg-light mb-3">Keine allgemeinen Fotos vorhanden. D1–D8-Fotos findest du direkt im passenden Accordion.</div>
-                <?php endif; ?>
-            </div>
-        </div>
-
-        <div class="card mb-4">
-            <div class="card-header bg-white d-flex justify-content-between align-items-center">
-                <span class="fw-bold">Allgemeine Dateien</span>
-                <span class="badge bg-light text-dark"><?= count($generalOtherFiles) ?> Dateien</span>
-            </div>
-            <div class="card-body">
-                <div class="list-group">
-                    <?php foreach ($generalOtherFiles as $file): ?>
-                        <a class="list-group-item list-group-item-action" href="file_download.php?id=<?= (int)$file['id'] ?>" target="_blank">
-                            <div class="d-flex flex-wrap gap-1 mb-1">
-                                <?= file_step_badge($file['step_key'] ?? null) ?>
-                                <?= file_category_badge($file['category'] ?? 'other') ?>
-                            </div>
-                            <div class="fw-bold"><?= e($file['original_name']) ?></div>
-                            <?php if (!empty($file['caption'])): ?>
-                                <div class="small text-muted mb-1"><?= nl2br(e((string)$file['caption'])) ?></div>
-                            <?php endif; ?>
-                            <div class="small text-muted"><?= e($file['uploaded_by_name'] ?? '-') ?> · <?= e($file['created_at']) ?> · <?= number_format((int)$file['size_bytes'] / 1024, 1, ',', '.') ?> KB</div>
-                        </a>
-                    <?php endforeach; ?>
-                    <?php if (!$generalOtherFiles): ?>
-                        <div class="text-muted">Keine allgemeinen Dateien vorhanden. D1–D8-Dateien findest du direkt im passenden Accordion.</div>
-                    <?php endif; ?>
-                </div>
-            </div>
-        </div>
-
-        <div class="card">
+        <div class="card claimview-card claimview-reveal-target">
             <div class="card-header bg-white fw-bold d-flex justify-content-between align-items-center">
-                <span>Historie</span>
+                <span class="claimview-section-title">Historie<?= claim_view_info('Historie', 'Zeigt die fallbezogene Änderungshistorie mit Zeitpunkt, Benutzer und Details. Das zentrale Änderungsprotokoll bleibt davon getrennt bestehen.') ?></span>
                 <span class="badge bg-light text-dark"><?= count($history) ?> Einträge</span>
             </div>
             <div class="card-body">
@@ -1784,6 +1455,267 @@ require __DIR__ . '/header.php';
         </div><!-- /.claim-side-sticky -->
     </div><!-- /.claim-side -->
 </div><!-- /.claim-layout -->
+
+
+<?php if (can_edit()): ?>
+<style>
+.claim-close-dialog {
+    position: fixed;
+    inset: 0;
+    z-index: 10950;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+}
+.claim-close-dialog.is-open { display: flex; }
+.claim-close-dialog-backdrop {
+    position: absolute;
+    inset: 0;
+    background: rgba(15,23,42,.48);
+    backdrop-filter: blur(7px);
+    -webkit-backdrop-filter: blur(7px);
+}
+.claim-close-dialog-panel {
+    position: relative;
+    width: min(640px, 100%);
+    max-height: min(760px, calc(100dvh - 36px));
+    overflow: auto;
+    border: 1px solid rgba(255,255,255,.72);
+    border-radius: 26px;
+    background: rgba(255,255,255,.97);
+    box-shadow: 0 30px 90px rgba(15,23,42,.28);
+}
+.claim-close-dialog-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 1.25rem 1.3rem 1rem;
+    border-bottom: 1px solid rgba(15,23,42,.08);
+}
+.claim-close-dialog-kicker {
+    margin-bottom: .25rem;
+    color: #0a84ff;
+    font-size: .76rem;
+    font-weight: 800;
+    letter-spacing: .08em;
+    text-transform: uppercase;
+}
+.claim-close-dialog-title {
+    margin: 0;
+    color: #111827;
+    font-size: clamp(1.25rem, 3vw, 1.65rem);
+    font-weight: 820;
+    letter-spacing: -.025em;
+}
+.claim-close-dialog-body { padding: 1.15rem 1.3rem; }
+.claim-close-ready,
+.claim-close-blocked {
+    border-radius: 18px;
+    padding: .95rem 1rem;
+}
+.claim-close-ready {
+    border: 1px solid rgba(34,197,94,.18);
+    background: rgba(240,253,244,.92);
+    color: #166534;
+}
+.claim-close-blocked {
+    border: 1px solid rgba(239,68,68,.16);
+    background: rgba(254,242,242,.94);
+    color: #991b1b;
+}
+.claim-close-list {
+    margin: .65rem 0 0;
+    padding-left: 1.15rem;
+}
+.claim-close-list li + li { margin-top: .35rem; }
+.claim-close-note {
+    margin-top: .9rem;
+    padding: .85rem 1rem;
+    border-radius: 16px;
+    background: #f8fafc;
+    color: #475569;
+    font-size: .9rem;
+}
+.claim-close-dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: .65rem;
+    padding: 1rem 1.3rem 1.25rem;
+    border-top: 1px solid rgba(15,23,42,.08);
+}
+body.claim-close-dialog-open { overflow: hidden; }
+@media (max-width: 575.98px) {
+    .claim-close-dialog { padding: 10px; align-items: flex-end; }
+    .claim-close-dialog-panel { max-height: calc(100dvh - 20px); border-radius: 24px 24px 18px 18px; }
+    .claim-close-dialog-actions { display: grid; grid-template-columns: 1fr; }
+    .claim-close-dialog-actions .btn { width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .claim-close-dialog-backdrop { backdrop-filter: none; -webkit-backdrop-filter: none; }
+}
+</style>
+
+<form id="claimCloseConfirmForm" method="post" action="claim_status_save.php" class="d-none">
+    <?= csrf_field() ?>
+    <input type="hidden" name="claim_id" value="<?= (int)$claim['id'] ?>">
+    <input type="hidden" name="status" value="closed">
+    <input type="hidden" name="close_source" value="d8">
+</form>
+
+<div
+    class="claim-close-dialog no-print"
+    id="claimCloseDialog"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="claimCloseDialogTitle"
+    aria-hidden="true"
+    data-auto-open="<?= $claimCloseAutoOpen ? '1' : '0' ?>"
+>
+    <div class="claim-close-dialog-backdrop" data-claim-close-cancel></div>
+    <div class="claim-close-dialog-panel" role="document">
+        <div class="claim-close-dialog-head">
+            <div>
+                <div class="claim-close-dialog-kicker">QM · Fallabschluss</div>
+                <h2 class="claim-close-dialog-title" id="claimCloseDialogTitle">Reklamation endgültig abschließen?</h2>
+            </div>
+            <button type="button" class="btn-close" data-claim-close-cancel aria-label="Abschlussdialog schließen"></button>
+        </div>
+
+        <div class="claim-close-dialog-body">
+            <?php if (!$claimCloseUnfinishedSteps): ?>
+                <div class="claim-close-ready">
+                    <strong>8D vollständig · 100 %</strong><br>
+                    Alle acht D-Schritte sind als erledigt gespeichert.
+                </div>
+            <?php else: ?>
+                <div class="claim-close-blocked">
+                    <strong>Abschluss noch nicht möglich.</strong><br>
+                    Folgende D-Schritte sind noch nicht erledigt:
+                    <ul class="claim-close-list">
+                        <?php foreach ($claimCloseUnfinishedSteps as $unfinishedStep): ?>
+                            <li><?= e((string)($unfinishedStep['step_key'] ?? '-')) ?> · <?= e((string)($unfinishedStep['title'] ?? '')) ?></li>
+                        <?php endforeach; ?>
+                    </ul>
+                </div>
+            <?php endif; ?>
+
+            <?php if ($claimCloseBlockingActions): ?>
+                <div class="claim-close-blocked mt-3">
+                    <strong>Offene Maßnahmen blockieren den Abschluss.</strong>
+                    <ul class="claim-close-list">
+                        <?php foreach ($claimCloseBlockingActions as $blockingAction): ?>
+                            <li>
+                                <strong><?= e((string)($blockingAction['title'] ?? 'Maßnahme')) ?></strong>
+                                · <?= e((string)($blockingAction['responsible_name'] ?? 'Nicht zugewiesen')) ?>
+                                <?php if (!empty($blockingAction['due_date'])): ?>
+                                    · Frist <?= e(date('d.m.Y', strtotime((string)$blockingAction['due_date']))) ?>
+                                <?php endif; ?>
+                            </li>
+                        <?php endforeach; ?>
+                    </ul>
+                </div>
+            <?php elseif (!$claimCloseUnfinishedSteps): ?>
+                <div class="claim-close-note">
+                    Mit der Bestätigung wird der Fallstatus auf <strong>Abgeschlossen</strong> gesetzt, der Abschluss in der Historie protokolliert und die vorhandene Abschluss-Benachrichtigung ausgeführt.
+                </div>
+            <?php endif; ?>
+        </div>
+
+        <div class="claim-close-dialog-actions">
+            <button type="button" class="btn btn-outline-secondary" data-claim-close-cancel>Zurück</button>
+            <button
+                type="button"
+                class="btn btn-success"
+                id="claimCloseConfirmButton"
+                <?= $claimCloseReady ? '' : 'disabled' ?>
+                title="<?= $claimCloseReady ? 'Reklamation endgültig abschließen' : 'Erst möglich, wenn alle D-Schritte und Maßnahmen erledigt sind.' ?>"
+            >
+                Reklamation abschließen
+            </button>
+        </div>
+    </div>
+</div>
+
+<script>
+(function () {
+    const statusForm = document.getElementById('claimStatusForm');
+    const statusSelect = document.getElementById('claimStatusSelect');
+    const dialog = document.getElementById('claimCloseDialog');
+    const confirmButton = document.getElementById('claimCloseConfirmButton');
+    const confirmForm = document.getElementById('claimCloseConfirmForm');
+
+    if (!dialog) return;
+
+    function openCloseDialog() {
+        dialog.classList.add('is-open');
+        dialog.setAttribute('aria-hidden', 'false');
+        document.body.classList.add('claim-close-dialog-open');
+        window.setTimeout(function () {
+            if (confirmButton && !confirmButton.disabled) {
+                confirmButton.focus();
+                return;
+            }
+            const cancel = dialog.querySelector('[data-claim-close-cancel]');
+            if (cancel) cancel.focus();
+        }, 40);
+    }
+
+    function closeCloseDialog() {
+        dialog.classList.remove('is-open');
+        dialog.setAttribute('aria-hidden', 'true');
+        document.body.classList.remove('claim-close-dialog-open');
+        if (statusSelect && statusForm && statusForm.dataset.currentStatus) {
+            statusSelect.value = statusForm.dataset.currentStatus;
+        }
+    }
+
+    if (statusForm && statusSelect) {
+        statusForm.addEventListener('submit', function (event) {
+            const currentStatus = String(statusForm.dataset.currentStatus || '');
+            if (statusSelect.value !== 'closed' || currentStatus === 'closed') {
+                return;
+            }
+            event.preventDefault();
+            openCloseDialog();
+        });
+    }
+
+    dialog.querySelectorAll('[data-claim-close-cancel]').forEach(function (button) {
+        button.addEventListener('click', closeCloseDialog);
+    });
+
+    if (confirmButton && confirmForm) {
+        confirmButton.addEventListener('click', function () {
+            if (confirmButton.disabled) return;
+            confirmButton.disabled = true;
+            confirmButton.innerHTML = '<span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>Abschließen...';
+            HTMLFormElement.prototype.submit.call(confirmForm);
+        });
+    }
+
+    document.addEventListener('keydown', function (event) {
+        if (event.key === 'Escape' && dialog.classList.contains('is-open')) {
+            closeCloseDialog();
+        }
+    });
+
+    if (dialog.dataset.autoOpen === '1') {
+        window.setTimeout(openCloseDialog, 80);
+    }
+})();
+</script>
+<?php endif; ?>
+
+<div class="claimview-info-backdrop no-print" id="claimViewInfoBackdrop" aria-hidden="true"></div>
+<div class="claimview-info-popover no-print" id="claimViewInfoPopover" role="dialog" aria-modal="false" aria-hidden="true">
+    <div class="claimview-info-head">
+        <div><div class="claimview-info-kicker">Info</div><div class="claimview-info-title" id="claimViewInfoTitle"></div></div>
+        <button type="button" class="claimview-info-close" id="claimViewInfoClose" aria-label="Info schließen">×</button>
+    </div>
+    <div class="claimview-info-body" id="claimViewInfoBody"></div>
+</div>
 
 <style>
 .service-dialog-backdrop {
@@ -2190,171 +2122,15 @@ document.addEventListener('click', async (ev) => {
 });
 </script>
 
-
-
-<?php if (can_edit()): ?>
-<form
-    id="claimAutoCloseForm"
-    method="post"
-    action="claim_status_save.php"
-    class="d-none"
->
-    <?= csrf_field() ?>
-    <input type="hidden" name="claim_id" value="<?= (int)$claim['id'] ?>">
-    <input type="hidden" name="status" value="closed">
-    <input type="hidden" name="close_source" value="d8">
-</form>
-
-<div
-    id="d8CloseDialog"
-    class="d8-close-dialog is-hidden"
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="d8CloseDialogTitle"
->
-    <div class="d8-close-dialog-backdrop" data-d8-close-cancel></div>
-
-    <div class="d8-close-dialog-panel">
-        <div class="d8-close-dialog-head">
-            <div>
-                <div class="d8-close-dialog-kicker">D8 · Abschluss</div>
-                <h2 class="d8-close-dialog-title" id="d8CloseDialogTitle">
-                    Soll die Reklamation abgeschlossen werden?
-                </h2>
-            </div>
-
-            <button
-                type="button"
-                class="btn-close"
-                data-d8-close-cancel
-                aria-label="Abschlussdialog schließen"
-            ></button>
-        </div>
-
-        <div class="d8-close-dialog-body">
-            <p class="mb-3">
-                D8 wird jetzt gespeichert und als erledigt markiert.
-                Du kannst anschließend nur D8 speichern oder die komplette
-                Reklamation abschließen.
-            </p>
-
-            <?php if ($closureBlockingActions): ?>
-                <div class="d8-close-dialog-blocked">
-                    <strong>Abschluss derzeit nicht möglich.</strong><br>
-                    Mindestens eine vergebene Maßnahme wurde von der betroffenen
-                    Person noch nicht als erledigt markiert.
-
-                    <ul class="d8-close-blocker-list">
-                        <?php foreach ($closureBlockingActions as $blockingAction): ?>
-                            <li class="d8-close-blocker-item">
-                                <div class="d8-close-blocker-title">
-                                    <?= e((string)($blockingAction['title'] ?? 'Maßnahme')) ?>
-                                </div>
-                                <div class="d8-close-blocker-meta">
-                                    Verantwortlich:
-                                    <?= e((string)($blockingAction['responsible_name'] ?? 'Nicht zugewiesen')) ?>
-                                    · Status:
-                                    <?= e(status_label((string)($blockingAction['status'] ?? 'open'))) ?>
-                                    <?php if (!empty($blockingAction['due_date'])): ?>
-                                        · Frist:
-                                        <?= e(date('d.m.Y', strtotime((string)$blockingAction['due_date']))) ?>
-                                    <?php endif; ?>
-                                </div>
-                            </li>
-                        <?php endforeach; ?>
-                    </ul>
-                </div>
-            <?php else: ?>
-                <div class="d8-close-dialog-note">
-                    Alle zusätzlichen Maßnahmen sind erledigt. Beim Abschluss
-                    erhalten Verantwortliche, Ersteller, Gruppenmitglieder und
-                    an Maßnahmen beteiligte Personen automatisch eine E-Mail
-                    mit dem Hinweis, dass die Reklamation erledigt wurde.
-                </div>
-            <?php endif; ?>
-        </div>
-
-        <div class="d8-close-dialog-actions">
-            <button
-                type="button"
-                class="btn btn-outline-secondary"
-                data-d8-close-cancel
-            >
-                Zurück
-            </button>
-
-            <button
-                type="button"
-                class="btn btn-outline-primary"
-                id="d8SaveOnlyButton"
-            >
-                Nur D8 speichern
-            </button>
-
-            <button
-                type="button"
-                class="btn btn-success"
-                id="d8CloseClaimButton"
-                <?= $closureBlockingActions ? 'disabled' : '' ?>
-                title="<?= $closureBlockingActions
-                    ? 'Abschluss erst möglich, wenn alle Maßnahmen erledigt sind.'
-                    : 'D8 speichern und Reklamation abschließen.' ?>"
-            >
-                Ja, Reklamation abschließen
-            </button>
-        </div>
-    </div>
-</div>
-<?php endif; ?>
-
-<div
-    id="claimCenterNotice"
-    class="claim-center-notice is-hidden"
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="claimCenterNoticeTitle"
-    aria-describedby="claimCenterNoticeBody"
->
-    <div class="claim-center-notice-backdrop" data-claim-notice-close></div>
-
-    <div class="claim-center-notice-panel" id="claimCenterNoticePanel">
-        <div class="claim-center-notice-head">
-            <h2 class="claim-center-notice-title" id="claimCenterNoticeTitle">
-                Hinweis
-            </h2>
-
-            <button
-                type="button"
-                class="btn-close"
-                data-claim-notice-close
-                aria-label="Hinweis schließen"
-            ></button>
-        </div>
-
-        <div class="claim-center-notice-body" id="claimCenterNoticeBody"></div>
-
-        <div class="claim-center-notice-actions">
-            <button
-                type="button"
-                class="btn btn-primary px-4"
-                data-claim-notice-close
-            >
-                Verstanden
-            </button>
-        </div>
-    </div>
-</div>
-
-
 <script>
 document.addEventListener('DOMContentLoaded', function () {
     const modal = document.getElementById('claimMetaEditModal');
-    const openButton = document.querySelector('[data-claim-meta-open]');
+    const openButtons = document.querySelectorAll('[data-claim-meta-open]');
     const closeButtons = document.querySelectorAll('[data-claim-meta-close]');
     let backdrop = null;
     let lastFocus = null;
 
-    if (!modal || !openButton) {
+    if (!modal || !openButtons.length) {
         return;
     }
 
@@ -2366,8 +2142,8 @@ document.addEventListener('DOMContentLoaded', function () {
         backdrop.addEventListener('click', closeModal);
     }
 
-    function openModal() {
-        lastFocus = document.activeElement;
+    function openModal(trigger) {
+        lastFocus = trigger;
 
         if (!backdrop) {
             createBackdrop();
@@ -2383,10 +2159,16 @@ document.addEventListener('DOMContentLoaded', function () {
         modal.classList.add('show');
         document.body.classList.add('modal-open');
 
-        const firstInput = modal.querySelector('input:not([type="hidden"]), select, textarea, button');
+        const target = trigger.dataset.claimMetaOpen ? document.getElementById(trigger.dataset.claimMetaOpen) : null;
+        const editable = 'input:not([type="hidden"]):not(:disabled), select:not(:disabled), textarea:not(:disabled), button:not(:disabled)';
+        const firstInput = target && modal.contains(target)
+            ? (target.matches(editable) ? target : (target.querySelector(editable) || target))
+            : modal.querySelector('.modal-body').querySelector(editable);
         if (firstInput) {
             setTimeout(function () {
-                firstInput.focus();
+                if (modal.classList.contains('show')) {
+                    firstInput.focus();
+                }
             }, 60);
         }
     }
@@ -2410,9 +2192,10 @@ document.addEventListener('DOMContentLoaded', function () {
         }
     }
 
-    openButton.addEventListener('click', function (event) {
-        event.preventDefault();
-        openModal();
+    openButtons.forEach(function (button) {
+        button.addEventListener('click', function () {
+            openModal(button);
+        });
     });
 
     closeButtons.forEach(function (button) {
@@ -2438,748 +2221,270 @@ document.addEventListener('DOMContentLoaded', function () {
 
 
 <script>
-document.addEventListener('DOMContentLoaded', function () {
-    const centerNotice = document.getElementById('claimCenterNotice');
-    const centerNoticePanel = document.getElementById('claimCenterNoticePanel');
-    const centerNoticeTitle = document.getElementById('claimCenterNoticeTitle');
-    const centerNoticeBody = document.getElementById('claimCenterNoticeBody');
+(function () {
+    document.documentElement.classList.add('claimview-reveal-ready');
 
-    function closeClaimCenterNotice() {
-        if (!centerNotice) {
-            return;
-        }
-
-        centerNotice.classList.add('is-hidden');
-        document.body.classList.remove('overflow-hidden');
-    }
-
-    function showClaimCenterNotice(message, options) {
-        if (!centerNotice || !centerNoticePanel || !centerNoticeTitle || !centerNoticeBody) {
-            return;
-        }
-
-        const settings = Object.assign({
-            title: 'Hinweis',
-            type: 'warning'
-        }, options || {});
-
-        centerNoticeTitle.textContent = String(settings.title || 'Hinweis');
-        centerNoticeBody.textContent = String(message || '');
-
-        centerNoticePanel.classList.remove('is-warning', 'is-danger', 'is-info');
-        centerNoticePanel.classList.add('is-' + String(settings.type || 'warning'));
-
-        centerNotice.classList.remove('is-hidden');
-        document.body.classList.add('overflow-hidden');
-
-        const closeButton = centerNotice.querySelector('[data-claim-notice-close]');
-
-        if (closeButton) {
-            window.setTimeout(function () {
-                closeButton.focus();
-            }, 50);
-        }
-    }
-
-    document.querySelectorAll('[data-claim-notice-close]').forEach(function (button) {
-        button.addEventListener('click', closeClaimCenterNotice);
-    });
-
-    document.addEventListener('keydown', function (event) {
-        if (event.key === 'Escape' && centerNotice && !centerNotice.classList.contains('is-hidden')) {
-            closeClaimCenterNotice();
-        }
-    });
-
-    const d8CloseDialog = document.getElementById('d8CloseDialog');
-    const d8SaveOnlyButton = document.getElementById('d8SaveOnlyButton');
-    const d8CloseClaimButton = document.getElementById('d8CloseClaimButton');
-
-    function requestD8CloseDecision() {
-        return new Promise(function (resolve) {
-            if (!d8CloseDialog || !d8SaveOnlyButton || !d8CloseClaimButton) {
-                resolve('save');
-                return;
-            }
-
-            let finished = false;
-
-            const finish = function (decision) {
-                if (finished) {
-                    return;
+    const revealTargets = Array.from(document.querySelectorAll('.claimview-reveal-target'));
+    if ('IntersectionObserver' in window) {
+        const observer = new IntersectionObserver(function (entries) {
+            entries.forEach(function (entry) {
+                if (entry.isIntersecting) {
+                    entry.target.classList.add('is-visible');
+                    observer.unobserve(entry.target);
                 }
-
-                finished = true;
-                d8CloseDialog.classList.add('is-hidden');
-                document.body.classList.remove('overflow-hidden');
-
-                d8SaveOnlyButton.removeEventListener('click', onSaveOnly);
-                d8CloseClaimButton.removeEventListener('click', onCloseClaim);
-                document.querySelectorAll('[data-d8-close-cancel]').forEach(function (button) {
-                    button.removeEventListener('click', onCancel);
-                });
-                document.removeEventListener('keydown', onKeyDown);
-
-                resolve(decision);
-            };
-
-            const onSaveOnly = function () {
-                finish('save');
-            };
-
-            const onCloseClaim = function () {
-                if (d8CloseClaimButton.disabled) {
-                    return;
-                }
-
-                finish('close');
-            };
-
-            const onCancel = function () {
-                finish(null);
-            };
-
-            const onKeyDown = function (event) {
-                if (event.key === 'Escape') {
-                    finish(null);
-                }
-            };
-
-            d8SaveOnlyButton.addEventListener('click', onSaveOnly);
-            d8CloseClaimButton.addEventListener('click', onCloseClaim);
-            document.querySelectorAll('[data-d8-close-cancel]').forEach(function (button) {
-                button.addEventListener('click', onCancel);
             });
-            document.addEventListener('keydown', onKeyDown);
+        }, { threshold: 0.07, rootMargin: '0px 0px -25px 0px' });
+        revealTargets.forEach(function (el, index) {
+            el.style.transitionDelay = Math.min(index * 24, 150) + 'ms';
+            observer.observe(el);
+        });
+    } else {
+        revealTargets.forEach(function (el) { el.classList.add('is-visible'); });
+    }
 
-            d8CloseDialog.classList.remove('is-hidden');
-            document.body.classList.add('overflow-hidden');
-
-            window.setTimeout(function () {
-                if (!d8CloseClaimButton.disabled) {
-                    d8CloseClaimButton.focus();
-                } else {
-                    d8SaveOnlyButton.focus();
-                }
-            }, 60);
+    const hero = document.querySelector('.claimview-hero');
+    if (hero && window.matchMedia('(hover:hover) and (pointer:fine)').matches && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        hero.addEventListener('pointermove', function (event) {
+            const rect = hero.getBoundingClientRect();
+            hero.style.setProperty('--cv-x', (((event.clientX - rect.left) / rect.width) * 100).toFixed(1) + '%');
+            hero.style.setProperty('--cv-y', (((event.clientY - rect.top) / rect.height) * 100).toFixed(1) + '%');
+        });
+        hero.addEventListener('pointerleave', function () {
+            hero.style.setProperty('--cv-x', '84%');
+            hero.style.setProperty('--cv-y', '18%');
         });
     }
 
-    const draftTextareas = document.querySelectorAll('.js-step-content-draft');
+    const popover = document.getElementById('claimViewInfoPopover');
+    const backdrop = document.getElementById('claimViewInfoBackdrop');
+    const titleEl = document.getElementById('claimViewInfoTitle');
+    const bodyEl = document.getElementById('claimViewInfoBody');
+    const closeBtn = document.getElementById('claimViewInfoClose');
+    const buttons = Array.from(document.querySelectorAll('.claimview-info-icon'));
+    let activeButton = null;
+    let pinned = false;
+    let hideTimer = null;
 
-    draftTextareas.forEach(function (textarea) {
-        const draftKey = textarea.dataset.draftKey || '';
+    if (!popover || !backdrop || !titleEl || !bodyEl || !buttons.length) return;
+    const isMobile = () => window.matchMedia('(max-width: 767.98px)').matches;
 
-        if (!draftKey) {
-            return;
-        }
-
-        const storedDraft = window.sessionStorage.getItem(draftKey);
-
-        if (storedDraft !== null && storedDraft !== textarea.value) {
-            textarea.value = storedDraft;
-        }
-
-        textarea.addEventListener('input', function () {
-            window.sessionStorage.setItem(draftKey, textarea.value);
+    function render(button) {
+        const title = button.dataset.cvTitle || 'Info';
+        const text = button.dataset.cvInfo || '';
+        const example = button.dataset.cvExample || '';
+        titleEl.textContent = title;
+        bodyEl.innerHTML = '';
+        text.split('||').filter(Boolean).forEach(function (part) {
+            const p = document.createElement('p'); p.textContent = part; bodyEl.appendChild(p);
         });
-    });
-
-    const pendingStoragePrefix = 'claim-step-pending-next-';
-
-    function openStepAccordion(stepKey) {
-        if (!stepKey) {
-            return;
+        if (example) {
+            const box = document.createElement('div'); box.className = 'claimview-info-example'; box.textContent = example.startsWith('Beispiel:') ? example : 'Beispiel: ' + example; bodyEl.appendChild(box);
         }
+    }
 
-        const target = document.getElementById('step' + stepKey);
+    function position(button) {
+        if (isMobile()) return;
+        const r = button.getBoundingClientRect();
+        const margin = 12;
+        const w = Math.min(410, window.innerWidth - 24);
+        popover.style.width = w + 'px';
+        const h = Math.min(popover.scrollHeight || 260, Math.min(window.innerHeight * .70, 600));
+        let left = r.right + 10;
+        if (left + w > window.innerWidth - margin) left = r.left - w - 10;
+        left = Math.max(margin, Math.min(left, window.innerWidth - w - margin));
+        let top = r.top + (r.height / 2) - (h / 2);
+        top = Math.max(margin, Math.min(top, window.innerHeight - h - margin));
+        popover.style.left = Math.round(left) + 'px';
+        popover.style.top = Math.round(top) + 'px';
+        popover.style.right = 'auto'; popover.style.bottom = 'auto';
+    }
 
-        if (!target) {
-            return;
-        }
-
-        document.querySelectorAll('#stepsAccordion .accordion-collapse.show').forEach(function (collapseEl) {
-            if (collapseEl === target) {
-                return;
-            }
-
-            if (window.bootstrap && window.bootstrap.Collapse) {
-                window.bootstrap.Collapse.getOrCreateInstance(collapseEl, {
-                    toggle: false
-                }).hide();
-            } else {
-                collapseEl.classList.remove('show');
-            }
-        });
-
-        if (window.bootstrap && window.bootstrap.Collapse) {
-            window.bootstrap.Collapse.getOrCreateInstance(target, {
-                toggle: false
-            }).show();
+    function show(button, makePinned) {
+        window.clearTimeout(hideTimer);
+        if (activeButton && activeButton !== button) activeButton.setAttribute('aria-expanded','false');
+        activeButton = button; pinned = !!makePinned;
+        render(button); button.setAttribute('aria-expanded','true');
+        popover.classList.add('is-open'); popover.setAttribute('aria-hidden','false');
+        if (isMobile()) {
+            backdrop.classList.add('is-open'); backdrop.setAttribute('aria-hidden','false'); document.body.classList.add('claimview-info-open');
+            popover.setAttribute('aria-modal','true');
         } else {
-            target.classList.add('show');
-
-            const button = document.querySelector(
-                '[data-bs-target="#' + CSS.escape(target.id) + '"]'
-            );
-
-            if (button) {
-                button.classList.remove('collapsed');
-                button.setAttribute('aria-expanded', 'true');
-            }
-        }
-
-        const targetHash = '#step' + stepKey;
-
-        if (window.location.hash !== targetHash) {
-            window.history.replaceState(
-                null,
-                '',
-                window.location.pathname + window.location.search + targetHash
-            );
-        }
-
-        window.setTimeout(function () {
-            const item = target.closest('.accordion-item');
-
-            if (item) {
-                item.scrollIntoView({
-                    behavior: 'smooth',
-                    block: 'start'
-                });
-            }
-        }, 180);
-    }
-
-    /*
-     * Nach der normalen Weiterleitung von claim_step_save.php prüfen wir,
-     * ob der Inhalt tatsächlich auf der Seite angekommen ist. Erst dann
-     * wird der nächste Schritt geöffnet und der lokale Entwurf gelöscht.
-     */
-    const currentClaimId = String(<?= (int)$claim['id'] ?>);
-    const pendingStorageKey = pendingStoragePrefix + currentClaimId;
-    const pendingRaw = window.sessionStorage.getItem(pendingStorageKey);
-
-    if (pendingRaw) {
-        try {
-            const pending = JSON.parse(pendingRaw);
-            const pendingAge = Date.now() - Number(pending.createdAt || 0);
-            const currentTextarea = pending.draftKey
-                ? document.querySelector(
-                    '.js-step-content-draft[data-draft-key="' + CSS.escape(pending.draftKey) + '"]'
-                )
-                : null;
-
-            const savedContentMatches = !currentTextarea
-                || String(currentTextarea.value || '') === String(pending.content || '');
-
-            if (
-                String(pending.claimId || '') === currentClaimId
-                && pendingAge >= 0
-                && pendingAge < 5 * 60 * 1000
-                && savedContentMatches
-            ) {
-                window.sessionStorage.removeItem(pendingStorageKey);
-
-                if (pending.draftKey) {
-                    window.sessionStorage.removeItem(String(pending.draftKey));
-                }
-
-                const closeAfterD8 = pending.closeAfterD8 === true
-                    && String(pending.currentStepKey || '') === 'D8';
-
-                if (closeAfterD8) {
-                    const closeForm = document.getElementById('claimAutoCloseForm');
-
-                    if (closeForm) {
-                        window.setTimeout(function () {
-                            HTMLFormElement.prototype.submit.call(closeForm);
-                        }, 80);
-                    } else {
-                        openStepAccordion('D8');
-                    }
-                } else {
-                    openStepAccordion(
-                        String(pending.nextStepKey || pending.currentStepKey || '')
-                    );
-                }
-            } else if (pendingAge >= 5 * 60 * 1000) {
-                window.sessionStorage.removeItem(pendingStorageKey);
-            }
-        } catch (error) {
-            console.error('D-Schritt-Weiterleitung konnte nicht ausgewertet werden:', error);
-            window.sessionStorage.removeItem(pendingStorageKey);
+            backdrop.classList.remove('is-open'); document.body.classList.remove('claimview-info-open'); popover.setAttribute('aria-modal','false');
+            requestAnimationFrame(function(){ position(button); });
         }
     }
 
-    /*
-     * Dateien werden bis zum Abschluss des D-Schritts nur im Browser gehalten.
-     * Pro D-Schritt kann der Mitarbeiter mehrere Dateien vormerken.
-     */
-    const stagedFilesByStep = new Map();
-    let stepSaveNavigationInProgress = false;
-
-    function stagedEntryId() {
-        if (window.crypto && typeof window.crypto.randomUUID === 'function') {
-            return window.crypto.randomUUID();
-        }
-
-        return 'staged-' + Date.now() + '-' + Math.random().toString(16).slice(2);
+    function hide(force) {
+        if (!force && pinned) return;
+        if (activeButton) activeButton.setAttribute('aria-expanded','false');
+        activeButton = null; pinned = false;
+        popover.classList.remove('is-open'); popover.setAttribute('aria-hidden','true'); popover.setAttribute('aria-modal','false');
+        backdrop.classList.remove('is-open'); backdrop.setAttribute('aria-hidden','true'); document.body.classList.remove('claimview-info-open');
     }
 
-    function formatStagedFileSize(bytes) {
-        const size = Number(bytes || 0);
+    function scheduleHide() { window.clearTimeout(hideTimer); hideTimer = window.setTimeout(function(){ hide(false); }, 120); }
 
-        if (size < 1024) {
-            return size + ' B';
-        }
-
-        if (size < 1024 * 1024) {
-            return (size / 1024).toLocaleString('de-DE', {
-                maximumFractionDigits: 1
-            }) + ' KB';
-        }
-
-        return (size / 1024 / 1024).toLocaleString('de-DE', {
-            maximumFractionDigits: 1
-        }) + ' MB';
-    }
-
-    function stagedFileExtension(filename) {
-        const cleanName = String(filename || '').trim();
-        const dotPosition = cleanName.lastIndexOf('.');
-
-        if (dotPosition < 0 || dotPosition === cleanName.length - 1) {
-            return 'DATEI';
-        }
-
-        return cleanName.slice(dotPosition + 1).toUpperCase().slice(0, 8);
-    }
-
-    function createStagedPreviewUrl(file) {
-        if (!file || !window.URL || typeof window.URL.createObjectURL !== 'function') {
-            return '';
-        }
-
-        return window.URL.createObjectURL(file);
-    }
-
-    function revokeStagedPreviewUrl(entry) {
-        if (
-            entry
-            && entry.previewUrl
-            && window.URL
-            && typeof window.URL.revokeObjectURL === 'function'
-        ) {
-            window.URL.revokeObjectURL(entry.previewUrl);
-            entry.previewUrl = '';
-        }
-    }
-
-    function stagedFilesForStep(stepKey) {
-        if (!stagedFilesByStep.has(stepKey)) {
-            stagedFilesByStep.set(stepKey, []);
-        }
-
-        return stagedFilesByStep.get(stepKey);
-    }
-
-    function renderStagedFiles(stepKey) {
-        const container = document.querySelector(
-            '.js-step-staged-files[data-step-key="' + CSS.escape(stepKey) + '"]'
-        );
-
-        if (!container) {
-            return;
-        }
-
-        const list = container.querySelector('.js-step-staged-list');
-        const count = container.querySelector('.js-step-staged-count');
-        const entries = stagedFilesForStep(stepKey);
-
-        if (!list || !count) {
-            return;
-        }
-
-        list.replaceChildren();
-        count.textContent = String(entries.length);
-        container.classList.toggle('d-none', entries.length === 0);
-
-        entries.forEach(function (entry) {
-            const item = document.createElement('div');
-            item.className = 'step-staged-file-item';
-
-            const previewLink = document.createElement('a');
-            previewLink.className = 'step-staged-file-preview-link';
-            previewLink.href = entry.previewUrl || '#';
-            previewLink.target = '_blank';
-            previewLink.rel = 'noopener';
-            previewLink.title = 'Vorschau groß öffnen';
-
-            if (!entry.previewUrl) {
-                previewLink.removeAttribute('target');
-                previewLink.addEventListener('click', function (event) {
-                    event.preventDefault();
-                });
-            }
-
-            if (entry.isImage && entry.previewUrl) {
-                const previewImage = document.createElement('img');
-                previewImage.className = 'step-staged-file-preview-image';
-                previewImage.src = entry.previewUrl;
-                previewImage.alt = 'Vorschau von ' + entry.file.name;
-                previewLink.append(previewImage);
-            } else {
-                const previewType = document.createElement('span');
-                previewType.className = 'step-staged-file-preview-type';
-                previewType.textContent = entry.extension || 'DATEI';
-                previewLink.append(previewType);
-            }
-
-            if (entry.previewUrl) {
-                const previewOpen = document.createElement('span');
-                previewOpen.className = 'step-staged-file-preview-open';
-                previewOpen.textContent = 'Öffnen';
-                previewLink.append(previewOpen);
-            }
-
-            const main = document.createElement('div');
-            main.className = 'step-staged-file-main';
-
-            const name = document.createElement('div');
-            name.className = 'step-staged-file-name';
-            name.textContent = entry.file.name;
-
-            const meta = document.createElement('div');
-            meta.className = 'step-staged-file-meta';
-
-            const metaParts = [
-                formatStagedFileSize(entry.file.size),
-                entry.categoryLabel || entry.category
-            ];
-
-            if (entry.caption) {
-                metaParts.push(entry.caption);
-            }
-
-            meta.textContent = metaParts.filter(Boolean).join(' · ');
-
-            const removeButton = document.createElement('button');
-            removeButton.type = 'button';
-            removeButton.className =
-                'btn btn-sm btn-outline-danger step-staged-file-remove';
-            removeButton.textContent = 'Entfernen';
-            removeButton.dataset.stagedFileId = entry.id;
-            removeButton.dataset.stepKey = stepKey;
-
-            main.append(name, meta);
-            item.append(previewLink, main, removeButton);
-            list.append(item);
-        });
-    }
-
-    document.querySelectorAll('.js-step-file-stage-form').forEach(function (stageForm) {
-        stageForm.addEventListener('submit', function (event) {
-            event.preventDefault();
-
-            const stepKey = String(stageForm.dataset.stepKey || '');
-            const fileInput = stageForm.querySelector('.js-step-file-input');
-            const categorySelect = stageForm.querySelector('[name="category"]');
-            const captionInput = stageForm.querySelector('[name="caption"]');
-            const selectedFiles = fileInput
-                ? Array.from(fileInput.files || [])
-                : [];
-
-            if (!stepKey || selectedFiles.length === 0) {
-                showClaimCenterNotice(
-                    'Bitte zuerst mindestens eine Datei auswählen.',
-                    {
-                        title: 'Keine Datei ausgewählt',
-                        type: 'warning'
-                    }
-                );
-                return;
-            }
-
-            const entries = stagedFilesForStep(stepKey);
-            const category = categorySelect
-                ? String(categorySelect.value || 'other')
-                : 'other';
-            const categoryLabel = categorySelect
-                && categorySelect.selectedOptions.length > 0
-                ? String(categorySelect.selectedOptions[0].textContent || category)
-                : category;
-            const caption = captionInput
-                ? String(captionInput.value || '').trim()
-                : '';
-
-            selectedFiles.forEach(function (file) {
-                entries.push({
-                    id: stagedEntryId(),
-                    file: file,
-                    category: category,
-                    categoryLabel: categoryLabel,
-                    caption: caption,
-                    isImage: String(file.type || '').toLowerCase().startsWith('image/'),
-                    extension: stagedFileExtension(file.name),
-                    previewUrl: createStagedPreviewUrl(file)
-                });
-            });
-
-            if (fileInput) {
-                fileInput.value = '';
-            }
-
-            if (captionInput) {
-                captionInput.value = '';
-            }
-
-            renderStagedFiles(stepKey);
+    buttons.forEach(function (button) {
+        if (button.form) button.tabIndex = -1;
+        button.addEventListener('mouseenter', function(){ if (!isMobile()) show(button, false); });
+        button.addEventListener('mouseleave', function(){ if (!isMobile()) scheduleHide(); });
+        button.addEventListener('focus', function(){ if (!isMobile()) show(button, false); });
+        button.addEventListener('blur', function(){ if (!isMobile()) scheduleHide(); });
+        button.addEventListener('click', function(event){
+            event.preventDefault(); event.stopPropagation();
+            if (activeButton === button && pinned) { hide(true); return; }
+            show(button, true);
         });
     });
-
-    document.addEventListener('click', function (event) {
-        const removeButton = event.target.closest('.step-staged-file-remove');
-
-        if (!removeButton) {
-            return;
-        }
-
-        const stepKey = String(removeButton.dataset.stepKey || '');
-        const entryId = String(removeButton.dataset.stagedFileId || '');
-        const entries = stagedFilesForStep(stepKey);
-        const removedEntry = entries.find(function (entry) {
-            return entry.id === entryId;
-        });
-        const nextEntries = entries.filter(function (entry) {
-            return entry.id !== entryId;
-        });
-
-        revokeStagedPreviewUrl(removedEntry);
-        stagedFilesByStep.set(stepKey, nextEntries);
-        renderStagedFiles(stepKey);
-    });
-
-    function rememberPendingStepNavigation(form, closeAfterD8) {
-        const draftKey = form.dataset.draftKey || '';
-        const claimId = String(form.dataset.claimId || '');
-        const currentStepKey = String(form.dataset.currentStepKey || '');
-        const nextStepKey = String(form.dataset.nextStepKey || '');
-        const contentTextarea = draftKey
-            ? document.querySelector(
-                '.js-step-content-draft[data-draft-key="' + CSS.escape(draftKey) + '"]'
-            )
-            : null;
-
-        window.sessionStorage.setItem(
-            pendingStoragePrefix + claimId,
-            JSON.stringify({
-                claimId: claimId,
-                currentStepKey: currentStepKey,
-                nextStepKey: nextStepKey,
-                draftKey: draftKey,
-                content: contentTextarea
-                    ? String(contentTextarea.value || '')
-                    : '',
-                closeAfterD8: closeAfterD8 === true,
-                createdAt: Date.now()
-            })
-        );
-    }
-
-    async function uploadStagedFiles(stepKey, submitButton) {
-        const entries = stagedFilesForStep(stepKey);
-        const stageForm = document.querySelector(
-            '.js-step-file-stage-form[data-step-key="' + CSS.escape(stepKey) + '"]'
-        );
-
-        if (!stageForm || entries.length === 0) {
-            return;
-        }
-
-        const total = entries.length;
-        let completed = 0;
-
-        while (entries.length > 0) {
-            const entry = entries[0];
-            completed++;
-
-            if (submitButton) {
-                submitButton.innerHTML =
-                    '<span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>'
-                    + 'Datei ' + completed + ' von ' + total + ' hochladen...';
-            }
-
-            const uploadData = new FormData(stageForm);
-            uploadData.set('file', entry.file, entry.file.name);
-            uploadData.set('category', entry.category);
-            uploadData.set('caption', entry.caption);
-
-            const response = await fetch(stageForm.action, {
-                method: 'POST',
-                body: uploadData,
-                credentials: 'same-origin',
-                redirect: 'follow',
-                cache: 'no-store',
-                headers: {
-                    'X-Requested-With': 'XMLHttpRequest'
-                }
-            });
-
-            const responseText = await response.text();
-
-            if (!response.ok) {
-                throw new Error(
-                    'Datei „' + entry.file.name
-                    + '“ konnte nicht hochgeladen werden. HTTP '
-                    + response.status
-                );
-            }
-
-            if (
-                response.url
-                && (
-                    response.url.includes('login.php')
-                    || response.url.includes('logout.php')
-                )
-            ) {
-                throw new Error(
-                    'Die Sitzung ist abgelaufen. Bitte erneut anmelden.'
-                );
-            }
-
-            /*
-             * Der bestehende upload_file.php-Endpunkt antwortet nach dem
-             * Speichern mit einer Weiterleitung zur Reklamation. fetch folgt
-             * dieser Weiterleitung vollständig; die Hauptseite bleibt stehen.
-             */
-            void responseText;
-
-            const uploadedEntry = entries.shift();
-            revokeStagedPreviewUrl(uploadedEntry);
-            renderStagedFiles(stepKey);
-        }
-    }
-
-    document.querySelectorAll('.js-step-final-save-form').forEach(function (form) {
-        form.addEventListener('submit', async function (event) {
-            if (form.dataset.saving === '1') {
-                event.preventDefault();
-                return;
-            }
-
-            const stepKey = String(form.dataset.currentStepKey || '');
-            const isFinalStep = form.dataset.isFinalStep === '1';
-            const claimAlreadyClosed = form.dataset.claimClosed === '1';
-            let closeAfterD8 = false;
-            let submitMustBeStartedManually = false;
-
-            if (isFinalStep && !claimAlreadyClosed) {
-                event.preventDefault();
-
-                const decision = await requestD8CloseDecision();
-
-                if (decision === null) {
-                    return;
-                }
-
-                closeAfterD8 = decision === 'close';
-                submitMustBeStartedManually = true;
-            }
-
-            const stagedEntries = stagedFilesForStep(stepKey);
-            const submitButton = form.querySelector(
-                'button[type="submit"], button:not([type])'
-            );
-            const originalButtonHtml = submitButton
-                ? submitButton.innerHTML
-                : '';
-
-            if (stagedEntries.length === 0) {
-                rememberPendingStepNavigation(form, closeAfterD8);
-                form.dataset.saving = '1';
-                stepSaveNavigationInProgress = true;
-
-                if (submitButton) {
-                    submitButton.disabled = true;
-                    submitButton.innerHTML =
-                        '<span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>'
-                        + (closeAfterD8
-                            ? 'D8 speichern und abschließen...'
-                            : 'Speichern...');
-                }
-
-                if (submitMustBeStartedManually) {
-                    HTMLFormElement.prototype.submit.call(form);
-                }
-
-                return;
-            }
-
-            event.preventDefault();
-            form.dataset.saving = '1';
-
-            if (submitButton) {
-                submitButton.disabled = true;
-            }
-
-            try {
-                await uploadStagedFiles(stepKey, submitButton);
-
-                if (submitButton) {
-                    submitButton.innerHTML =
-                        '<span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>'
-                        + (closeAfterD8
-                            ? 'D8 speichern und abschließen...'
-                            : 'D-Schritt speichern...');
-                }
-
-                rememberPendingStepNavigation(form, closeAfterD8);
-                stepSaveNavigationInProgress = true;
-
-                HTMLFormElement.prototype.submit.call(form);
-            } catch (error) {
-                console.error(error);
-                form.dataset.saving = '0';
-                stepSaveNavigationInProgress = false;
-
-                if (submitButton) {
-                    submitButton.disabled = false;
-                    submitButton.innerHTML = originalButtonHtml;
-                }
-
-                showClaimCenterNotice(
-                    error instanceof Error
-                        ? error.message
-                        : 'Die vorgemerkte Datei konnte nicht hochgeladen werden.',
-                    {
-                        title: 'Upload nicht möglich',
-                        type: 'danger'
-                    }
-                );
-            }
-        });
-    });
-
-    window.addEventListener('beforeunload', function (event) {
-        if (stepSaveNavigationInProgress) {
-            return;
-        }
-
-        const hasStagedFiles = Array.from(stagedFilesByStep.values()).some(
-            function (entries) {
-                return entries.length > 0;
-            }
-        );
-
-        if (!hasStagedFiles) {
-            return;
-        }
-
-        event.preventDefault();
-        event.returnValue = '';
-    });
-});
+    popover.addEventListener('mouseenter', function(){ window.clearTimeout(hideTimer); });
+    popover.addEventListener('mouseleave', function(){ if (!isMobile()) scheduleHide(); });
+    closeBtn.addEventListener('click', function(){ hide(true); });
+    backdrop.addEventListener('click', function(){ hide(true); });
+    document.addEventListener('keydown', function(event){ if (event.key === 'Escape') hide(true); });
+    document.addEventListener('click', function(event){ if (!isMobile() && !event.target.closest('.claimview-info-popover') && !event.target.closest('.claimview-info-icon')) hide(true); });
+    window.addEventListener('resize', function(){ if (activeButton) { if (isMobile()) show(activeButton, pinned); else { backdrop.classList.remove('is-open'); document.body.classList.remove('claimview-info-open'); position(activeButton); } } });
+    window.addEventListener('scroll', function(){ if (activeButton && !isMobile()) position(activeButton); }, true);
+})();
 </script>
 
+
+<script>
+(function () {
+    function formatBytes(bytes) {
+        const value = Number(bytes || 0);
+        if (value < 1024) return value + ' B';
+        if (value < 1024 * 1024) return (value / 1024).toFixed(1).replace('.', ',') + ' KB';
+        return (value / (1024 * 1024)).toFixed(1).replace('.', ',') + ' MB';
+    }
+
+    document.querySelectorAll('[data-step-edit-form]').forEach(function (form) {
+        const input = form.querySelector('[data-step-file-input]');
+        const preview = form.querySelector('[data-step-file-preview]');
+        const count = form.querySelector('[data-step-pending-count]');
+        if (!input || !preview || !count) return;
+
+        let selectedFiles = [];
+        let objectUrls = [];
+
+        function revokeUrls() {
+            objectUrls.forEach(function (url) { URL.revokeObjectURL(url); });
+            objectUrls = [];
+        }
+
+        function syncInputFiles() {
+            if (typeof DataTransfer === 'undefined') {
+                input.value = '';
+                selectedFiles = [];
+                return false;
+            }
+            const transfer = new DataTransfer();
+            selectedFiles.forEach(function (file) { transfer.items.add(file); });
+            input.files = transfer.files;
+            return true;
+        }
+
+        function render() {
+            revokeUrls();
+            preview.innerHTML = '';
+            count.textContent = selectedFiles.length === 1
+                ? '1 ausgewählt'
+                : selectedFiles.length + ' ausgewählt';
+            preview.hidden = selectedFiles.length === 0;
+
+            selectedFiles.forEach(function (file, index) {
+                const card = document.createElement('div');
+                card.className = 'claim-step-preview-card';
+
+                const media = document.createElement('div');
+                media.className = 'claim-step-preview-media';
+
+                if ((file.type || '').startsWith('image/')) {
+                    const url = URL.createObjectURL(file);
+                    objectUrls.push(url);
+                    const img = document.createElement('img');
+                    img.src = url;
+                    img.alt = '';
+                    media.appendChild(img);
+                } else {
+                    const icon = document.createElement('span');
+                    icon.className = 'claim-step-preview-fileicon';
+                    icon.setAttribute('aria-hidden', 'true');
+                    icon.textContent = '📄';
+                    media.appendChild(icon);
+                }
+
+                const meta = document.createElement('div');
+                meta.className = 'claim-step-preview-meta';
+                const name = document.createElement('div');
+                name.className = 'claim-step-preview-name';
+                name.title = file.name;
+                name.textContent = file.name;
+                const size = document.createElement('div');
+                size.className = 'claim-step-preview-size';
+                size.textContent = formatBytes(file.size) + ' · noch nicht gespeichert';
+                meta.appendChild(name);
+                meta.appendChild(size);
+
+                const remove = document.createElement('button');
+                remove.type = 'button';
+                remove.className = 'claim-step-preview-remove';
+                remove.setAttribute('aria-label', file.name + ' entfernen');
+                remove.title = 'Aus Auswahl entfernen';
+                remove.textContent = '×';
+                remove.addEventListener('click', function () {
+                    selectedFiles.splice(index, 1);
+                    syncInputFiles();
+                    render();
+                });
+
+                card.appendChild(media);
+                card.appendChild(meta);
+                card.appendChild(remove);
+                preview.appendChild(card);
+            });
+        }
+
+        input.addEventListener('change', function () {
+            selectedFiles = Array.from(input.files || []);
+            render();
+        });
+
+        form.addEventListener('reset', function () {
+            selectedFiles = [];
+            setTimeout(render, 0);
+        });
+
+        window.addEventListener('beforeunload', revokeUrls, { once: true });
+    });
+})();
+</script>
+
+<?php if (can_edit()): ?>
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+    const ref = document.getElementById('claimMetaReferenceType');
+    const fields = document.getElementById('claimMetaArticleFields');
+    if (!ref || !fields) return;
+    const inputs = Array.from(fields.querySelectorAll('input, select, textarea'));
+    const update = () => {
+        const article = ref.value === 'article';
+        fields.classList.toggle('d-none', !article);
+        inputs.forEach(input => { input.disabled = !article; });
+        const nr = fields.querySelector('[name="article_number"]');
+        if (nr) nr.required = article;
+    };
+    ref.addEventListener('change', function () {
+        if (ref.value !== 'article' && ref.dataset.original === 'article') {
+            if (!window.confirm('Artikelbezug entfernen? Beim Speichern werden die Artikeldaten einschließlich Charge und Lieferschein entfernt.')) {
+                ref.value = 'article';
+            }
+        }
+        update();
+    });
+    update();
+});
+</script>
+<?php endif; ?>
+
+<script src="assets/8d-documents.js?v=20261202-v15"></script>
 <?php require __DIR__ . '/footer.php'; ?>
