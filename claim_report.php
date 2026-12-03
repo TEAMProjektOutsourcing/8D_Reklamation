@@ -228,8 +228,7 @@ require __DIR__ . '/header.php';
 .claimreport-step,
 .claimreport-action-section,
 .claimreport-files,
-.claimreport-print-panel,
-.claimreport-signature {
+.claimreport-print-panel {
     border:1px solid var(--cr-line) !important;
     border-radius:22px !important;
     background:var(--cr-surface);
@@ -300,8 +299,6 @@ require __DIR__ . '/header.php';
 .claimreport-action-due { color:var(--action-accent);font-weight:850; }
 
 .claimreport-files .card-body { padding:1rem; }
-.claimreport-signature { min-height:112px;display:flex;align-items:flex-end;padding:1rem;background:#fff; }
-.claimreport-signature-line { width:100%;padding-top:.65rem;border-top:1px solid #94a3b8;color:#475569;font-weight:750; }
 
 .claimreport-info-wrap { display:inline-flex;align-items:center;flex:0 0 auto; }
 .claimreport-info-icon {
@@ -356,7 +353,7 @@ html.claimreport-reveal-ready .claimreport-reveal:not(.is-visible) { opacity:0;t
     .claimreport-subtitle { font-size:.92rem; }
     .claimreport-actions { display:grid;grid-template-columns:1fr; }
     .claimreport-actions .btn { width:100%; }
-    .claimreport-card,.claimreport-step,.claimreport-action-section,.claimreport-files,.claimreport-print-panel,.claimreport-signature { border-radius:18px !important; }
+    .claimreport-card,.claimreport-step,.claimreport-action-section,.claimreport-files,.claimreport-print-panel { border-radius:18px !important; }
     .claimreport-meta-grid,.claimreport-text-grid,.claimreport-print-grid,.claimreport-action-row { grid-template-columns:1fr; }
     .claimreport-action-row { gap:.52rem;padding:.78rem; }
     .claimreport-action-field { display:grid;grid-template-columns:102px minmax(0,1fr);gap:.55rem;align-items:start; }
@@ -512,7 +509,6 @@ html.claimreport-reveal-ready .claimreport-reveal:not(.is-visible) { opacity:0;t
     .claimreport-step,
     .claimreport-action-section,
     .claimreport-files,
-    .claimreport-signature,
     .claimreport-file-card,
     .claimreport-meta-item,
     .claimreport-text-block,
@@ -856,40 +852,6 @@ html.claimreport-reveal-ready .claimreport-reveal:not(.is-visible) { opacity:0;t
         white-space: nowrap !important;
     }
 
-    [data-print-section='signaturen'] {
-        margin-top: 2.5mm !important;
-        break-inside: avoid-page !important;
-        page-break-inside: avoid !important;
-    }
-
-    [data-print-section='signaturen'] .row {
-        display: grid !important;
-        grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
-        gap: 4mm !important;
-        margin: 0 !important;
-    }
-
-    [data-print-section='signaturen'] .row > [class*='col-'] {
-        width: auto !important;
-        padding: 0 !important;
-    }
-
-    .claimreport-signature {
-        min-height: 18mm !important;
-        padding: 3.2mm !important;
-        border: .3mm solid #98a2b3 !important;
-        border-radius: 0 !important;
-        background: #fff !important;
-        break-inside: avoid-page;
-        page-break-inside: avoid;
-    }
-
-    .claimreport-signature-line {
-        padding-top: 1.7mm !important;
-        border-top: .25mm solid #64748b !important;
-        font-size: 6.8pt !important;
-    }
-
     .badge {
         border-radius: .9mm !important;
         font-size: 6.1pt !important;
@@ -986,7 +948,6 @@ html.claimreport-reveal-ready .claimreport-reveal:not(.is-visible) { opacity:0;t
                 <?php endforeach; ?>
                 <label class="claimreport-print-option"><input class="form-check-input mt-1" type="checkbox" data-report-print-option value="massnahmen" checked><span><span class="claimreport-print-option-title">Maßnahmen</span><span class="claimreport-print-option-sub">Aufgaben, Fristen und Status</span></span></label>
                 <label class="claimreport-print-option"><input class="form-check-input mt-1" type="checkbox" data-report-print-option value="fotos" checked><span><span class="claimreport-print-option-title">Bilder / Anhänge</span><span class="claimreport-print-option-sub">Nachweise innerhalb der D-Punkte und allgemeine Anhänge</span></span></label>
-                <label class="claimreport-print-option"><input class="form-check-input mt-1" type="checkbox" data-report-print-option value="signaturen" checked><span><span class="claimreport-print-option-title">Unterschriften</span><span class="claimreport-print-option-sub">Freigabefelder am Ende des Berichts</span></span></label>
             </div>
             <div class="d-flex flex-wrap justify-content-between gap-2">
                 <div class="d-flex flex-wrap gap-2"><button type="button" class="btn btn-sm btn-outline-secondary" onclick="setReportPrintSelection(true)">Alle auswählen</button><button type="button" class="btn btn-sm btn-outline-secondary" onclick="setReportPrintSelection(false)">Alle abwählen</button></div>
@@ -1114,13 +1075,6 @@ html.claimreport-reveal-ready .claimreport-reveal:not(.is-visible) { opacity:0;t
         </div>
     </section>
 
-    <section class="claimreport-reveal" data-print-section="signaturen">
-        <div class="claimreport-heading-row mb-2"><h2 class="claimreport-section-title">Freigaben / Unterschriften</h2><?= claim_report_info('Freigaben / Unterschriften', 'Diese Felder sind für eine ausgedruckte oder als PDF weitergegebene Berichtsversion vorgesehen. Sie verändern keine Freigaben im digitalen System.') ?></div>
-        <div class="row g-3">
-            <div class="col-md-6"><div class="claimreport-signature"><div class="claimreport-signature-line">Datum / Unterschrift Verantwortlicher</div></div></div>
-            <div class="col-md-6"><div class="claimreport-signature"><div class="claimreport-signature-line">Datum / Freigabe Qualität</div></div></div>
-        </div>
-    </section>
     </div>
 </div>
 
