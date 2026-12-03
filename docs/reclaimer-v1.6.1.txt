@@ -1,0 +1,44 @@
+8D-Reclaimer v1.6.1 – Abschlussfreigabe / Stellvertretung
+Datum: 03.12.2026
+
+VORAUSSETZUNG
+Die vollständige v1.6 ist bereits installiert (SQL 07a und 07b inkl. 20 Schutztriggern). Diese Aktualisierung basiert auf dem ausgelieferten v1.6-Programm-ZIP. Sie ersetzt nur fünf PHP-Dateien; Report, Header, übrige Module und Trigger werden nicht geändert. Individuelle Änderungen am produktiven Stand vor dem Überschreiben vergleichen. Vollständiges Backup von Programm und Datenbank anfertigen. Zunächst Testsystem / Wartungsfenster verwenden.
+
+INSTALLATION
+1. In phpMyAdmin die Reclaimer-Datenbank auswählen. SHOW COLUMNS FROM qm8d_close_reviewers; ausführen. Wenn beide neuen Spalten deputy_user_id und deputy_active noch fehlen, die separate Datei 08_8d_abschlussfreigabe_stellvertretung.sql einmal ausführen. Wenn beide schon vorhanden sind, nicht erneut ausführen. Bei nur einer vorhandenen Spalte oder Fehlern zunächst abbrechen und Schema prüfen. Es werden keine neuen Trigger angelegt und keine bestehenden Zuordnungen geändert.
+2. Programm-ZIP direkt im vorhandenen Reclaimer-Hauptverzeichnis entpacken; die enthaltenen Dateien mit ihren relativen Pfaden ersetzen. Das includes-Verzeichnis nicht vollständig löschen oder ersetzen.
+3. Administration > Abschlussfreigabe je Standort öffnen. Bestehende Hauptprüfer müssen mit Namen/E-Mail erscheinen. Alle vorhandenen Zuordnungen bleiben erhalten. Stellvertreter sind zunächst nicht zugewiesen.
+4. Stellvertreter auswählen und speichern (einzeln oder Alle Änderungen speichern). Der Hauptprüfer und der Stellvertreter müssen unterschiedliche aktive Benutzer mit gültiger E-Mail, Bearbeitungsrecht und Standortzugriff sein.
+5. Optional bei Urlaub/Abwesenheit die Option Vertretung aktiv wählen. Dann werden neue Einreichungen ausschließlich dem Stellvertreter zugewiesen; falls dieser ungültig oder selbst verantwortlich ist, wird blockiert. Im normalen Modus bleibt der Hauptprüfer bevorzugt; wenn dieser selbst der Fallverantwortliche ist oder nicht mehr berechtigt/aktiv ist bzw. keine gültige E-Mail-Adresse hat, wird ein gültiger Stellvertreter gewählt.
+6. Eine gespeicherte Zuordnung über Test-E-Mail prüfen. Versand nutzt den vorhandenen claim_group_send_mail-Helfer. Testnachrichten enthalten keine Reklamationsinhalte. Test bezieht sich ausschließlich auf die gespeicherten Zuordnungen, nicht auf ungespeicherte Eingaben. Zwischen Test-E-Mails sind mindestens 30 Sekunden vorgesehen. Erfolg bedeutet Übergabe an den Mailserver, nicht bestätigte Zustellung.
+
+SAMMELFUNKTIONEN
+- Für alle Standorte übernehmen speichert den gewählten Hauptprüfer sofort für alle aktiven Standorte. Nur Benutzer mit Zugriff auf alle aktiven Standorte werden angeboten. Stellvertreter und deren Aktivierung bleiben erhalten. Konflikte oder unzulässige Zuordnungen führen zum vollständigen Rollback.
+- Alle Änderungen speichern speichert die aktuell ausgewählten Zeilen gemeinsam in einer Transaktion. Einzelne Zeilen lassen sich weiterhin getrennt speichern. Eine nicht mehr aktuelle Standortliste wird abgewiesen. Die Administration bitte nicht parallel in mehreren Fenstern ändern, da beim Speichern die angezeigte Auswahl übernommen wird.
+- Bereits eingereichte Fälle behalten ihren fest zugewiesenen Prüfer, auch wenn Vertretung aktiviert wird. Bei Abwesenheit offene Anfrage als Verantwortlicher/Admin begründet zurückziehen und erneut einreichen. Kein automatischer Wechsel der Entscheidungsberechtigung, keine Selbstfreigabe.
+
+TESTCHECKLISTE
+- Bestehende Hauptprüfer werden angezeigt, keine neue Zuordnung erforderlich.
+- Eine Zeile speichern; andere Standorte bleiben unverändert.
+- Alle Änderungen speichern; ungültige Zeile verhindert Teilspeicherung.
+- Zentrale Hauptprüfer-Zuweisung; Stellvertretung bleibt erhalten.
+- Test-E-Mail an gespeicherten Hauptprüfer/Stellvertreter, tatsächlichen Eingang im Postfach prüfen.
+- Testreklamation: Hauptprüfer ist unabhängig => Hauptprüfer erhält Anfrage.
+- Testreklamation: Hauptprüfer ist Fallverantwortlicher => unabhängiger Stellvertreter erhält Anfrage. Ohne gültigen unabhängigen Stellvertreter bleibt Einreichung gesperrt.
+- Aktive Vertretung => Stellvertreter erhält neue Anfrage. Keine Selbstfreigabe.
+- Rückweisung/Freigabe, alte offene Anfrage und Historie überprüfen.
+- SQL 07b: Schutztrigger weiterhin vorhanden. v1.6.1 ersetzt oder entfernt keinen Trigger.
+
+GITHUB (nach erfolgreichem Test)
+Die fünf Programmdateien im lokalen Repo C:\8D REport\8D_Reklamation mit relativen Pfaden ersetzen. Die SQL-Datei unter sql/reclaimer-v1.6/08_8d_abschlussfreigabe_stellvertretung.sql und diese Anleitung z. B. unter docs/reclaimer-v1.6.1.txt ablegen. Falls v1.6 noch nicht versioniert wurde, auch die übrigen v1.6-Dateien und SQL 07a/07b (passende KAS-Version) sowie die Anleitung sichern. Keine produktiven Daten, Zugangsdaten oder Dokumente hochladen; Repository möglichst privat halten.
+PowerShell:
+cd "C:\8D REport\8D_Reklamation"
+git add -- close_review_admin.php claim_view.php claim_status_save.php includes/8d_close_review.php includes/8d_close_review_panel.php sql/reclaimer-v1.6/08_8d_abschlussfreigabe_stellvertretung.sql docs/reclaimer-v1.6.1.txt
+git --no-pager diff --cached --stat
+git --no-pager diff --cached --check
+git commit -m "v1.6.1 - Stellvertretung und zentrale Abschlussfreigabe-Konfiguration"
+git push origin main
+
+PRÜFSTATUS
+5 PHP-Dateien: Syntaxprüfung erfolgreich (PHP 8.4 CLI).
+37 bestehende PHP-Regeltests; 37 simulierte Abschluss-Handler-Tests, davon 13 neu zur Stellvertretung; 18 simulierte Administrationstests inklusive HTML-Ausgabe, Sammelaktionen und Testmail. Tests verwenden ein PDO-Testdouble und simulierten Mailversand, keinen MySQL-/MariaDB-Server. SQL-Migration, echter Browserbetrieb und E-Mail-Zustellung sind noch nicht auf dem Zielserver getestet. Der Live-Abgleich und GitHub-Push sind nicht durchgeführt.

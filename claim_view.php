@@ -9,6 +9,8 @@ require_once __DIR__ . '/qm_helper.php';
 require_once __DIR__ . '/analytics_access_helper.php';
 require_once __DIR__ . '/includes/8d_extension.php';
 require_once __DIR__ . '/includes/8d_documents.php';
+require_once __DIR__ . '/includes/8d_close_review.php';
+require_once __DIR__ . '/includes/8d_partner_catalog.php';
 require_login();
 
 $id = (int)($_GET['id'] ?? 0);
@@ -57,7 +59,45 @@ $steps = $stepsStmt->fetchAll();
 $claimViewUser = current_user();
 $claimViewUserId = (int)($claimViewUser['id'] ?? 0);
 $claimViewUserRole = (string)($claimViewUser['role'] ?? '');
-$claimViewCanSeeAllActions = ($claimViewUserRole === 'admin');
+// v1.6 – Eine Freigabe ist an den konkret zugewiesenen Prüfer gebunden.
+$qm8dReviewReady = qm8d_review_ready($db);
+$qm8dReview = null; $qm8dConfiguredUser = null; $qm8dAssignedUser = null;
+$qm8dSubmittedUser = null; $qm8dDecisionUser = null;
+$qm8dPending = false; $qm8dFinal = false; $qm8dCanReview = false;
+$qm8dCanSubmit = false; $qm8dCanWithdraw = false; $qm8dCanRetryRequest = false; $qm8dCanRetryDecision = false; $qm8dConfigOk = false;
+$claimViewIsClosed = qm8d_review_is_terminal((string)$claim['status']);
+if ($qm8dReviewReady) {
+    try {
+        $qm8dSite = (int)($claim['standort_id'] ?? 0);
+        $qm8dReview = qm8d_review_latest($db, $id);
+        $qm8dConfiguredUser = qm8d_review_configured_user($db, $qm8dSite, false, (int)($claim['responsible_user_id'] ?? 0));
+        $qm8dConfigOk = qm8d_review_email_valid($qm8dConfiguredUser)
+            && qm8d_review_user_at_site($db, $qm8dConfiguredUser, $qm8dSite)
+            && (int)$qm8dConfiguredUser['id'] !== (int)($claim['responsible_user_id'] ?? 0);
+        $qm8dPending = $qm8dReview && $qm8dReview['state'] === 'pending';
+        $qm8dFinal = $qm8dReview && $qm8dReview['state'] === 'approved' && !$qm8dReview['reopened_at'] && $claimViewIsClosed;
+        $qm8dCanReview = $qm8dPending && (string)$claim['status'] === 'waiting'
+            && qm8d_review_is_reviewer($claim,$qm8dReview,$claimViewUser??[])
+            && qm8d_review_user_at_site($db,$claimViewUser,$qm8dSite);
+        $qm8dCanSubmit = !$qm8dPending && !$claimViewIsClosed && $qm8dConfigOk
+            && qm8d_review_is_submitter($claim,$claimViewUser??[])
+            && qm8d_review_email_valid($claimViewUser) && qm8d_review_user_at_site($db,$claimViewUser,$qm8dSite);
+        if ($qm8dReview) {
+            $qm8dAssignedUser = qm8d_review_user($db,(int)$qm8dReview['reviewer_user_id']);
+            $qm8dSubmittedUser = qm8d_review_user($db,(int)$qm8dReview['submitted_by']);
+            $qm8dDecisionUser = qm8d_review_user($db,(int)($qm8dReview['decided_by']??0));
+            $qm8dIsResponsible = qm8d_review_is_submitter($claim,$claimViewUser??[]);
+            $qm8dCanWithdraw = $qm8dPending && can_edit() && ($qm8dIsResponsible || is_admin() || $claimViewUserId===(int)$qm8dReview['submitted_by']);
+            $qm8dCanRetryRequest = $qm8dPending && ($qm8dCanWithdraw || $qm8dCanReview);
+            $qm8dCanRetryDecision = can_edit() && ($qm8dIsResponsible || is_admin() || in_array($claimViewUserId,[(int)$qm8dReview['submitted_by'],(int)($qm8dReview['decided_by']??0)],true));
+        }
+    } catch (Throwable $e) {
+        error_log('8D Abschlussfreigabe Ansicht: '.$e->getMessage());
+        $qm8dReviewReady=false;$qm8dCanSubmit=false;$qm8dCanReview=false;$qm8dCanWithdraw=false;$qm8dCanRetryRequest=false;$qm8dCanRetryDecision=false;
+    }
+}
+$claimViewCanEdit = can_edit() && !$qm8dFinal && !$qm8dCanReview;
+$claimViewCanSeeAllActions = ($claimViewUserRole === 'admin') || $qm8dCanReview;
 
 $actionsWhereSql = 'WHERE a.claim_id = ?';
 $actionsParams = [$id];
@@ -227,7 +267,7 @@ try {
         FROM claim_actions a
         LEFT JOIN users u ON u.id = a.responsible_user_id
         WHERE a.claim_id = ?
-          AND a.status IN ('open', 'in_progress')
+          AND (a.status NOT IN ('done', 'cancelled') OR a.status IS NULL)
         ORDER BY
             CASE WHEN a.due_date IS NULL THEN 1 ELSE 0 END,
             a.due_date ASC,
@@ -236,12 +276,16 @@ try {
     $claimCloseBlockingActions = $claimCloseBlockingStmt->fetchAll();
 } catch (Throwable $e) {
     error_log('Abschlussprüfung in claim_view fehlgeschlagen: ' . $e->getMessage());
+    $claimCloseBlockingActions[]=['title'=>'Maßnahmenprüfung fehlgeschlagen','responsible_name'=>'Administration informieren'];
 }
 
-$claimCloseReady = !$claimCloseUnfinishedSteps && !$claimCloseBlockingActions;
-$claimCloseAutoOpen = can_edit()
-    && (string)($claim['status'] ?? '') !== 'closed'
-    && (string)($_GET['close_dialog'] ?? '') === '1';
+$qm8dStepCounts = array_count_values(array_map(static fn(array $step): string => (string)$step['step_key'], $steps));
+for ($qm8dD=1;$qm8dD<=8;$qm8dD++) {
+    $qm8dKey='D'.$qm8dD;
+    if (($qm8dStepCounts[$qm8dKey]??0)!==1) $claimCloseUnfinishedSteps[]=['step_key'=>$qm8dKey,'title'=>'Fehlender oder doppelter D-Schritt'];
+}
+$claimCloseReady = $qm8dCanSubmit && !$claimCloseUnfinishedSteps && !$claimCloseBlockingActions;
+$claimCloseAutoOpen = $qm8dCanSubmit && (string)($_GET['close_dialog'] ?? '') === '1';
 
 $claimViewIsClosed = in_array((string)$claim['status'], ['closed', 'rejected', 'archived'], true);
 $claimViewTone = 'dark';
@@ -566,6 +610,7 @@ html.claimview-reveal-ready .claimview-reveal-target:not(.is-visible) { opacity:
         <h1 class="h3 fw-bold claim-title mb-1"><?= e($claim['claim_number']) ?> · <?= e($claim['short_description']) ?></h1>
         <div class="d-flex flex-wrap gap-2 align-items-center">
             <?= status_badge($claim['status']) ?>
+            <?php if ($qm8dPending): ?><span class="badge bg-warning text-dark">Wartet auf Freigabe</span><?php endif; ?>
             <span class="badge bg-dark" title="Bearbeitungszeitraum: <?= e($claimProcessingLabel) ?>"><?= e(priority_label($claim['priority'])) ?> · <?= e($claimProcessingLabel) ?></span>
             <?= location_badge(isset($claim['standort_id']) ? (int)$claim['standort_id'] : null) ?>
             <span class="text-muted">Partner: <?= e($claim['partner_name']) ?></span>
@@ -581,6 +626,8 @@ html.claimview-reveal-ready .claimview-reveal-target:not(.is-visible) { opacity:
 </div>
 
 
+<?php require __DIR__ . '/includes/8d_close_review_panel.php'; ?>
+
 <div class="card mb-3 eightd-progress-card claimview-card claimview-reveal-target no-print">
     <div class="card-body">
         <div class="d-flex flex-column flex-xl-row justify-content-between gap-3 mb-4">
@@ -589,7 +636,7 @@ html.claimview-reveal-ready .claimview-reveal-target:not(.is-visible) { opacity:
                 <div class="h4 fw-bold mb-1"><?= $progress ?>% abgeschlossen</div>
                 <div class="text-muted small">Aktueller Schritt: <?= e($steps[$currentStepIndex]['step_key'] ?? '-') ?> · <?= e($steps[$currentStepIndex]['title'] ?? '-') ?></div>
             </div>
-            <?php if (can_edit()): ?>
+            <?php if ($qm8dReviewReady && can_edit() && !$qm8dPending && (!$claimViewIsClosed || (is_admin() && in_array($claim['status'],['closed','rejected'],true)))): ?>
                 <form
                     method="post"
                     action="claim_status_save.php"
@@ -599,20 +646,21 @@ html.claimview-reveal-ready .claimview-reveal-target:not(.is-visible) { opacity:
                 >
                     <?= csrf_field() ?>
                     <input type="hidden" name="claim_id" value="<?= (int)$claim['id'] ?>">
-                    <label class="form-label small text-muted mb-1 claimview-section-title">Fallstatus ändern<?= claim_view_info('Fallstatus', 'Der Fallstatus beschreibt den Gesamtzustand der Reklamation. Beim Wechsel auf „Abgeschlossen“ öffnet sich zuerst der Abschlussdialog. Dort werden D1–D8 und offene Maßnahmen noch einmal geprüft.', 'Beispiel: Bei 100 % D-Fortschritt kannst du „Abgeschlossen“ auswählen und anschließend den Abschluss bestätigen.') ?></label>
+                    <label class="form-label small text-muted mb-1 claimview-section-title">Fallstatus ändern<?= claim_view_info('Fallstatus', 'Der endgültige Abschluss erfordert die separate Freigabe durch den zugewiesenen Vorgesetzten. Der Verantwortliche reicht zuerst D1–D8 und alle Maßnahmen zur Prüfung ein.') ?></label>
                     <div class="input-group">
                         <select name="status" class="form-select" id="claimStatusSelect">
-                            <?php foreach (['new','in_progress','waiting','overdue','closed','rejected','archived'] as $s): ?>
-                                <option value="<?= e($s) ?>" <?= $claim['status'] === $s ? 'selected' : '' ?>><?= e(status_label($s)) ?></option>
+                            <?php $qm8dStatusOptions=$claimViewIsClosed?[(string)$claim['status'],'archived']:array_merge(['new','in_progress','waiting','overdue'],$qm8dCanSubmit?['closed']:[]); ?>
+                            <?php foreach (array_unique($qm8dStatusOptions) as $s): ?>
+                                <option value="<?= e($s) ?>" <?= $claim['status'] === $s ? 'selected' : '' ?>><?= e($s==='closed'&&!$claimViewIsClosed?'Zur Freigabe einreichen':status_label($s)) ?></option>
                             <?php endforeach; ?>
                         </select>
                         <button class="btn btn-outline-primary">Speichern</button>
                     </div>
                     <div class="small text-muted mt-1">
                         <?php if ($progress >= 100): ?>
-                            8D ist vollständig. Bei <strong>Abgeschlossen</strong> öffnet sich vor dem endgültigen Abschluss noch die QM-Prüfung.
+                            8D ist vollständig. Der Fallverantwortliche kann zur Abschlussfreigabe einreichen.
                         <?php else: ?>
-                            Ein endgültiger Abschluss ist möglich, sobald D1–D8 erledigt sind.
+                            Eine Einreichung ist erst nach vollständiger Bearbeitung und Erledigung aller Maßnahmen möglich.
                         <?php endif; ?>
                     </div>
                 </form>
@@ -642,7 +690,7 @@ html.claimview-reveal-ready .claimview-reveal-target:not(.is-visible) { opacity:
         <div class="card claimview-card claimview-reveal-target">
             <div class="card-header bg-white fw-bold d-flex flex-wrap justify-content-between align-items-center gap-2">
                 <span class="claimview-section-title">Reklamationsdetails<?= claim_view_info('Reklamationsdetails', 'Hier stehen die Grunddaten und alle erfassten Vorfalldetails. In den 8D-Schritten findest du jeweils die Angaben, die du für die Bearbeitung brauchst.') ?></span>
-                <?php if (can_edit()): ?>
+                <?php if ($claimViewCanEdit): ?>
                     <button type="button" class="btn btn-sm btn-outline-primary no-print" id="claimMetaEditOpen" data-claim-meta-open>
                         Reklamation bearbeiten
                     </button>
@@ -663,7 +711,7 @@ html.claimview-reveal-ready .claimview-reveal-target:not(.is-visible) { opacity:
                         <dt>Verantwortlich</dt>
                         <dd>
                             <?= e($claim['responsible_name'] ?? '-') ?>
-                            <?php if (can_edit() && (int)($claim['responsible_user_id'] ?? 0) > 0): ?>
+                            <?php if ($claimViewCanEdit && (int)($claim['responsible_user_id'] ?? 0) > 0): ?>
                                 <form method="post" action="claim_meta_save.php" class="mt-1 no-print">
                                     <?= csrf_field() ?>
                                     <input type="hidden" name="claim_id" value="<?= (int)$id ?>">
@@ -774,7 +822,7 @@ html.claimview-reveal-ready .claimview-reveal-target:not(.is-visible) { opacity:
 
 
 
-<?php if (can_edit()): ?>
+<?php if ($claimViewCanEdit): ?>
 <div class="modal fade claim-meta-edit-fallback" id="claimMetaEditModal" tabindex="-1" aria-hidden="true" data-claim-meta-modal>
     <div class="modal-dialog modal-xl modal-dialog-scrollable">
         <form method="post" action="claim_meta_save.php" class="modal-content claim-meta-edit-modal">
@@ -820,7 +868,7 @@ html.claimview-reveal-ready .claimview-reveal-target:not(.is-visible) { opacity:
 
                         <div class="col-lg-6">
                             <label class="form-label">Kunde / Lieferant / Bereich *</label>
-                            <input name="partner_name" class="form-control" required maxlength="190" value="<?= e($claim['partner_name']) ?>">
+                            <?php qm8d_partner_widget($db, ['fixed'=>(int)($claim['standort_id'] ?? 0)], 'fixed', (string)$claim['claim_type'], (string)$claim['partner_name']); ?>
                         </div>
 
                         <div class="col-md-3">
@@ -1073,7 +1121,7 @@ html.claimview-reveal-ready .claimview-reveal-target:not(.is-visible) { opacity:
                                         </dd>
                                     </div>
                                 </dl>
-                                <?php if (can_edit()): ?>
+                                <?php if ($claimViewCanEdit): ?>
                                     <div class="d-flex flex-wrap gap-2 no-print">
                                         <button type="button" class="btn btn-sm btn-outline-secondary" data-claim-meta-open="claimMetaResponsible">Zuständigkeit bearbeiten</button>
                                         <?php if ($allClaimGroups): ?>
@@ -1084,11 +1132,11 @@ html.claimview-reveal-ready .claimview-reveal-target:not(.is-visible) { opacity:
                             </section>
                         <?php endif; ?>
                         <?php $context = $claimStepContext[$step['step_key']] ?? null; ?>
-                        <?php if ($context && ($context['fields'] || $context['notes'] || (can_edit() && $context['editTarget'] !== ''))): ?>
+                        <?php if ($context && ($context['fields'] || $context['notes'] || ($claimViewCanEdit && $context['editTarget'] !== ''))): ?>
                             <?php claim_view_render_step_context($context); ?>
                         <?php endif; ?>
 
-                        <?php if (can_edit()): ?>
+                        <?php if ($claimViewCanEdit): ?>
                             <form method="post" action="claim_step_save.php" enctype="multipart/form-data" class="mb-3 claim-step-edit-form" data-step-edit-form>
                                 <?= csrf_field() ?>
                                 <input type="hidden" name="claim_id" value="<?= (int)$claim['id'] ?>">
@@ -1166,11 +1214,11 @@ html.claimview-reveal-ready .claimview-reveal-target:not(.is-visible) { opacity:
                                 <span class="badge bg-light text-dark"><?= $currentStepFileCount ?> Dateien</span>
                             </div>
 
-                            <?php if (can_edit() && $fileMetaEnabled): ?>
+                            <?php if ($claimViewCanEdit && $fileMetaEnabled): ?>
                                 <div class="claim-step-upload-saved-note small text-muted mb-3">
                                     Neue Fotos und Dateien werden oben zusammen mit dem D-Schritt gespeichert.
                                 </div>
-                            <?php elseif (can_edit() && !$fileMetaEnabled && is_admin()): ?>
+                            <?php elseif ($claimViewCanEdit && !$fileMetaEnabled && is_admin()): ?>
                                 <div class="alert alert-warning small mb-3">
                                     Für Fotos direkt im D-Schritt bitte einmal
                                     <a href="run_photo_analytics_migration.php">die Fotodoku-Migration</a> ausführen.
@@ -1225,7 +1273,7 @@ html.claimview-reveal-ready .claimview-reveal-target:not(.is-visible) { opacity:
 
                         <hr>
                         <h3 class="h6 fw-bold claimview-section-title">Maßnahme zu <?= e($step['step_key']) ?> hinzufügen<?= claim_view_info('Maßnahme anlegen', 'Eine Maßnahme wird direkt diesem D-Schritt zugeordnet. Die Frist wird zunächst aus dem Bearbeitungszeitraum der Reklamationspriorität vorbelegt und kann angepasst werden.') ?></h3>
-                        <?php if (can_edit()): ?>
+                        <?php if ($claimViewCanEdit): ?>
                             <form method="post" action="action_store.php" class="row g-2">
                                 <?= csrf_field() ?>
                                 <input type="hidden" name="claim_id" value="<?= (int)$claim['id'] ?>">
@@ -1308,7 +1356,7 @@ html.claimview-reveal-ready .claimview-reveal-target:not(.is-visible) { opacity:
                             <td class="text-nowrap"><?= action_due_hint($action) ?></td>
                             <td><?= status_badge($action['status']) ?></td>
                             <td class="text-end text-nowrap">
-                                <?php if (can_edit()): ?>
+                                <?php if ($claimViewCanEdit): ?>
                                     <button class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#actionEdit<?= (int)$action['id'] ?>">Bearbeiten</button>
                                     <?php if (!action_is_closed($action) && !empty($action['responsible_email'])): ?>
                                         <form method="post" action="action_reminder.php" class="d-inline">
@@ -1457,7 +1505,7 @@ html.claimview-reveal-ready .claimview-reveal-target:not(.is-visible) { opacity:
 </div><!-- /.claim-layout -->
 
 
-<?php if (can_edit()): ?>
+<?php if ($qm8dCanSubmit): ?>
 <style>
 .claim-close-dialog {
     position: fixed;
@@ -1578,7 +1626,7 @@ body.claim-close-dialog-open { overflow: hidden; }
         <div class="claim-close-dialog-head">
             <div>
                 <div class="claim-close-dialog-kicker">QM · Fallabschluss</div>
-                <h2 class="claim-close-dialog-title" id="claimCloseDialogTitle">Reklamation endgültig abschließen?</h2>
+                <h2 class="claim-close-dialog-title" id="claimCloseDialogTitle">Reklamation zur Freigabe einreichen?</h2>
             </div>
             <button type="button" class="btn-close" data-claim-close-cancel aria-label="Abschlussdialog schließen"></button>
         </div>
@@ -1618,7 +1666,7 @@ body.claim-close-dialog-open { overflow: hidden; }
                 </div>
             <?php elseif (!$claimCloseUnfinishedSteps): ?>
                 <div class="claim-close-note">
-                    Mit der Bestätigung wird der Fallstatus auf <strong>Abgeschlossen</strong> gesetzt, der Abschluss in der Historie protokolliert und die vorhandene Abschluss-Benachrichtigung ausgeführt.
+                    Mit der Bestätigung wird der Vorgang an <strong><?= e((string)($qm8dConfiguredUser['name']??'den Vorgesetzten')) ?></strong> zur Prüfung eingereicht. Eine E-Mail wird versendet. Der Fall bleibt bis zur Freigabe offen.
                 </div>
             <?php endif; ?>
         </div>
@@ -1630,9 +1678,9 @@ body.claim-close-dialog-open { overflow: hidden; }
                 class="btn btn-success"
                 id="claimCloseConfirmButton"
                 <?= $claimCloseReady ? '' : 'disabled' ?>
-                title="<?= $claimCloseReady ? 'Reklamation endgültig abschließen' : 'Erst möglich, wenn alle D-Schritte und Maßnahmen erledigt sind.' ?>"
+                title="<?= $claimCloseReady ? 'Reklamation zur Freigabe einreichen' : 'Erst möglich, wenn alle D-Schritte und Maßnahmen erledigt sind.' ?>"
             >
-                Reklamation abschließen
+                Zur Freigabe einreichen
             </button>
         </div>
     </div>
@@ -1690,7 +1738,7 @@ body.claim-close-dialog-open { overflow: hidden; }
         confirmButton.addEventListener('click', function () {
             if (confirmButton.disabled) return;
             confirmButton.disabled = true;
-            confirmButton.innerHTML = '<span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>Abschließen...';
+            confirmButton.innerHTML = '<span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>Einreichen...';
             HTMLFormElement.prototype.submit.call(confirmForm);
         });
     }
@@ -2459,7 +2507,7 @@ document.addEventListener('DOMContentLoaded', function () {
 })();
 </script>
 
-<?php if (can_edit()): ?>
+<?php if ($claimViewCanEdit): ?>
 <script>
 document.addEventListener('DOMContentLoaded', function () {
     const ref = document.getElementById('claimMetaReferenceType');
@@ -2487,4 +2535,5 @@ document.addEventListener('DOMContentLoaded', function () {
 <?php endif; ?>
 
 <script src="assets/8d-documents.js?v=20261202-v15"></script>
+<script src="assets/8d-partner-catalog.js?v=20261203-162"></script>
 <?php require __DIR__ . '/footer.php'; ?>

@@ -28,7 +28,7 @@ if ($eightdMailReady) {
             <?php if ($eightdMail['file_name']!==null): ?><a class="btn btn-sm btn-outline-primary mt-2" href="8d_claim_email_download.php?claim_id=<?= (int)$id ?>&amp;email_id=<?= (int)$eightdMail['id'] ?>">Originaldatei öffnen / speichern (<?= number_format((int)$eightdMail['file_size']/1024,1,',','.') ?> KB)</a><?php endif; ?>
         </details>
         <?php endforeach; ?>
-        <?php if (can_edit()): ?>
+        <?php if (($claimViewCanEdit ?? can_edit())): ?>
         <details class="mt-3 no-print">
             <summary class="fw-semibold text-primary">Weitere E-Mail hinzufügen</summary>
             <form method="post" action="8d_claim_email_add.php" enctype="multipart/form-data" class="mt-3">

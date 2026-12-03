@@ -1,0 +1,89 @@
+TPO 8D-Reclaimer v1.6.2 – Partner-Stammdaten
+03.12.2026
+
+VORAUSSETZUNG
+Die funktionierende Version 1.6.1 (Abschlussfreigabe und Stellvertretung),
+mit den SQL-Migrationen 07a, 07b und 08, muss installiert sein.
+Dieses Update ist zusätzlich und ändert weder die vorhandenen Schutztrigger
+noch die bereits erfassten Reklamationen oder den Bericht.
+
+INSTALLATION
+1. Datenbank und die vier zu ersetzenden PHP-Dateien sichern.
+2. In phpMyAdmin die Reclaimer-Datenbank auswählen und
+   09_8d_partner_stammdaten.sql einmalig importieren.
+   Die neue Tabelle qm8d_partner_catalog beginnt leer.
+   Kontrolle: SHOW TABLES LIKE 'qm8d_partner_catalog';
+3. Programm-ZIP entpacken und die sechs Dateien mit unveränderten
+   relativen Pfaden in das Reclaimer-Hauptverzeichnis hochladen:
+   claim_create.php
+   claim_store.php
+   claim_view.php
+   claim_meta_save.php
+   includes/8d_partner_catalog.php
+   assets/8d-partner-catalog.js
+4. Formular mit Strg+F5 neu laden.
+
+FUNKTION
+- Die Liste richtet sich nach dem ausgewählten Standort (Berechtigungsstandort)
+  und der tatsächlichen Reklamationsart: Kunde, Lieferant, interner Bereich.
+- Sonstiges öffnet Freitext und die Frage zur dauerhaften Übernahme.
+- Ja: Der Name wird nach erfolgreichem Speichern in derselben Standort-/Art-Liste
+  angeboten. Nein: Der Name wird nur in der Reklamation gespeichert.
+- Gleiche Namen bei Groß-/Kleinschreibung und Leerzeichen werden erkannt.
+  Ähnlich geschriebene, aber unterschiedliche Namen werden nicht automatisch
+  zusammengeführt. Die zuerst gespeicherte Schreibweise bleibt erhalten.
+- Ein bereits vorhandener Katalogname kann unabhängig von einer erneuten
+  Übernahme wiederverwendet werden. Es werden keine Altdaten automatisch importiert.
+- Bestehende Fälle speichern wie bisher den historischen Text in claims.partner_name.
+  Alte Freitextnamen können beim Bearbeiten mit Ja in die Liste übernommen werden.
+- Die Übernahme erfolgt innerhalb derselben Datenbanktransaktion wie der Fall;
+  der eindeutige Index sichert auch die gleichzeitige Übernahme desselben Namens.
+- Bereits freigegebene und nicht wieder geöffnete Fälle sind für den neuen
+  Bearbeitungspfad gesperrt. Die ursprünglichen Abschlussregeln bleiben bestehen.
+
+QUELLSTAND / WICHTIG
+claim_create.php, claim_store.php und claim_meta_save.php wurden gegen
+GitHub main (TEAMProjektOutsourcing/8D_Reklamation) verifiziert:
+  claim_create.php     40774143cabeb637f4f29eb64ba0d00a075b3bd5
+  claim_store.php      2be1f071e0c93d4e6a959f04c6412ee4288e8a86
+  claim_meta_save.php  38b33e1d3c9cba1f01c12dcb73449769a79aed62
+(Blob-SHA vor dem Update, LF.)
+claim_view.php basiert ausdrücklich auf dem zuletzt gelieferten v1.6.1-Paket.
+Falls die Serverdateien inzwischen unabhängig geändert wurden, vor dem
+Überschreiben vergleichen und die Änderungen zusammenführen. Der Live-Stand
+wurde nicht direkt geprüft. SQL 09 erfordert keine TRIGGER-Berechtigung.
+
+TESTCHECKLISTE
+1. Standort und Art Kundenreklamation auswählen. Sonstiges -> VW Hannover -> Ja.
+   Vollständige Testreklamation speichern.
+2. Neue Reklamation am selben Standort/gleicher Art: VW Hannover erscheint.
+3. Freitext VW  HANNOVER mit Ja verwenden: kein doppelter Listeneintrag.
+4. Sonstiges -> Einmaliger Kunde -> Nein: keine dauerhafte Listenübernahme.
+5. Standort bzw. Art wechseln: eigene Liste, keine Übernahme aus anderer Liste.
+6. Bei bestehender offener Reklamation Bearbeiten: alten Text unverändert
+   speichern oder bewusst in die Liste übernehmen.
+7. Abschlussfreigabe und Stellvertretung wie bisher prüfen.
+
+LOKALE PRÜFUNGEN
+5 PHP-Dateien: Syntaxprüfung bestanden. JavaScript: Syntaxprüfung bestanden.
+24 PHP-Tests mit simuliertem PDO, 13 Browser-Tests mit synthetischen Daten.
+Kein echter MySQL-/MariaDB-Server und kein Live-Test des Gesamtsystems verfügbar.
+
+GITHUB (erst nach erfolgreichem Test)
+Vorher sicherstellen, dass auch v1.6/v1.6.1 vollständig im lokalen Git-Repository
+enthalten sind. Die sechs Programmdateien wie oben hineinkopieren.
+Die SQL-Datei nach sql/reclaimer-v1.6/09_8d_partner_stammdaten.sql legen.
+Dann in PowerShell:
+  cd "C:\8D REport\8D_Reklamation"
+  git add -- claim_create.php claim_store.php claim_view.php claim_meta_save.php includes/8d_partner_catalog.php assets/8d-partner-catalog.js sql/reclaimer-v1.6/09_8d_partner_stammdaten.sql
+  git --no-pager diff --cached --stat
+  git --no-pager diff --cached --check
+  git commit -m "v1.6.2 - Wiederverwendbare Partner-Stammdaten"
+  git push origin main
+Keine produktiven Partnerdaten, Kundendokumente oder Zugangsdaten übertragen.
+Repository-Sichtbarkeit prüfen. Direkter Push über ChatGPT nicht verfügbar.
+
+ROLLBACK
+Bei Problemen die vier gesicherten Originaldateien zurückkopieren.
+Die neue leere bzw. inzwischen gepflegte Tabelle kann erhalten bleiben.
+Keine gespeicherten Partner oder bestehende Reklamationen löschen.

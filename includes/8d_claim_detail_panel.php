@@ -18,7 +18,7 @@ $channelLabels=eightd_notification_channels();
 <div class="card mb-4">
     <div class="card-header bg-white fw-bold d-flex justify-content-between align-items-center">
         <span>Erweiterte Vorfalldaten · Werk / Bereich / Beschreibung &amp; Verantwortung</span>
-        <?php if($ext && can_edit()): ?><a href="#8dDetailEdit" class="btn btn-sm btn-outline-primary no-print">Fachliche Daten bearbeiten</a><?php endif; ?>
+        <?php if($ext && ($claimViewCanEdit ?? can_edit())): ?><a href="#8dDetailEdit" class="btn btn-sm btn-outline-primary no-print">Fachliche Daten bearbeiten</a><?php endif; ?>
     </div>
     <div class="card-body">
     <?php if(!$ext): ?>
@@ -68,7 +68,7 @@ $channelLabels=eightd_notification_channels();
         <?php foreach (['impact_description'=>'Auswirkungen','immediate_action'=>'Sofortmaßnahme','evidence_notes'=>'Historische Nachweisnotizen'] as $key=>$label): ?>
           <?php if(trim((string)$ext[$key])!==''): ?><hr><div class="small text-muted mb-1"><?= $fmt($label) ?></div><div><?= nl2br($fmt($ext[$key])) ?></div><?php endif; ?>
         <?php endforeach; ?>
-        <?php if(can_edit()): ?>
+        <?php if(($claimViewCanEdit ?? can_edit())): ?>
         <details class="mt-4 no-print" id="8dDetailEdit"><summary class="fw-bold btn btn-outline-primary btn-sm">Fachliche Angaben bearbeiten</summary>
             <form action="8d_claim_details_save.php" method="post" id="eightdDetailForm" class="mt-3 border rounded p-3">
                 <?= csrf_field() ?><input type="hidden" name="claim_id" value="<?= (int)$id ?>">

@@ -9,6 +9,7 @@ require_once __DIR__ . '/qm_helper.php';
 require_once __DIR__ . '/includes/8d_extension.php';
 require_once __DIR__ . '/includes/8d_email_helper.php';
 require_once __DIR__ . '/includes/8d_documents.php';
+require_once __DIR__ . '/includes/8d_partner_catalog.php';
 require_login();
 
 if (!can_edit()) {
@@ -146,10 +147,11 @@ $siteIds = array_map('intval', array_column($eightdCatalog['sites'], 'id'));
 $eightdCatalog['areas'] = array_values(array_filter($eightdCatalog['areas'], static fn($r)=>in_array((int)$r['site_id'],$siteIds,true)));
 $eightdCatalog['siteCategories'] = array_values(array_filter($eightdCatalog['siteCategories'], static fn($r)=>in_array((int)$r['site_id'],$siteIds,true)));
 $selectedSite = '';
-$siteUsers = []; $siteGroups = [];
+$siteUsers = []; $siteGroups = []; $partnerSiteMap = [];
 foreach ($eightdCatalog['sites'] as $siteRow) {
     $sid = (int)$siteRow['id'];
     $lid = locations_enabled() ? (int)$siteRow['standort_id'] : null;
+    $partnerSiteMap[(string)$sid] = (int)$lid;
     if ($lid !== null && $lid === (int)$selectedLocationId) $selectedSite = (string)$sid;
     $siteUsers[$sid] = get_users_for_select($lid);
     $siteGroups[$sid] = claim_group_dedupe_for_select(active_claim_groups_for_select($lid));
@@ -505,7 +507,7 @@ body.claim-group-overlay-open, body.claim-info-overlay-open { overflow:hidden; }
                         <option value="unknown" selected>Noch ungeklärt</option><option value="yes">Ja</option><option value="no">Nein</option>
                     </select><div class="form-text" id="customerImpactHint">Interne Entdeckung kann trotzdem eine Kundenauswirkung haben.</div></div>
                 <div class="col-md-4"><label class="form-label">Kunde / Lieferant / interner Bereich *</label>
-                    <input class="form-control" name="partner_name" required maxlength="180" placeholder="z. B. VW, Reinigungsfirma, eigener Bereich"></div>
+                    <?php qm8d_partner_widget(pdo(), $partnerSiteMap, (string)$selectedSite, 'internal', '', 'siteUnitSelect'); ?></div>
                 <div class="col-md-4"><label class="form-label">Weitere beteiligte Partei</label>
                     <input class="form-control" name="involved_party" maxlength="180" placeholder="z. B. VW als Kunde und Materiallieferant"></div>
                 <div class="col-md-4"><label class="form-label">Reklamationsdatum *</label>
@@ -1145,6 +1147,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
 <script id="eightdCatalogData" type="application/json"><?= json_encode($eightdCatalog, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_THROW_ON_ERROR) ?></script>
 <script src="assets/8d-claim-form.js?v=20261202"></script>
+<script src="assets/8d-partner-catalog.js?v=20261203-162"></script>
 <script src="assets/8d-documents.js?v=20261202-v15"></script>
 <script defer src="assets/8d-email-paste.js?v=20261202-13"></script>
 <script defer src="assets/8d-decisions.js?v=20261202-14"></script>

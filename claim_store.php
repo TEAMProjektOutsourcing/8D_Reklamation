@@ -8,6 +8,7 @@ require_once __DIR__ . '/qm_helper.php';
 require_once __DIR__ . '/includes/8d_extension.php';
 require_once __DIR__ . '/includes/8d_email_helper.php';
 require_once __DIR__ . '/includes/8d_documents.php';
+require_once __DIR__ . '/includes/8d_partner_catalog.php';
 require_login();
 if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && empty($_POST) && empty($_FILES) && (int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 0) {
     http_response_code(413);
@@ -47,7 +48,6 @@ if (!in_array($claimType, $allowedTypes, true)) {
     $claimType = 'customer';
 }
 
-$partnerName = trim((string)($_POST['partner_name'] ?? ''));
 $shortDescription = trim((string)($_POST['short_description'] ?? ''));
 $problemDescription = trim((string)($_POST['problem_description'] ?? '')) ?: null;
 $claimDate = (string)($_POST['claim_date'] ?? date('Y-m-d'));
@@ -85,8 +85,8 @@ if ($responsibleUserId !== null && locations_enabled()) {
     }
 }
 
-if ($partnerName === '' || $shortDescription === '') {
-    flash('danger', 'Bitte Partner und Kurzbeschreibung ausfüllen.');
+if ($shortDescription === '') {
+    flash('danger', 'Bitte die Kurzbeschreibung ausfüllen.');
     redirect('claim_create.php');
 }
 
@@ -94,6 +94,8 @@ $qm8dWritten = [];
 $qm8dCommitted = false;
 try {
     $db->beginTransaction();
+    $partner = qm8d_partner_resolve($db, $_POST, (int)$standortId, $claimType, (int)$user['id']);
+    $partnerName = $partner['name'];
 
     if (locations_enabled()) {
         $stmt = $db->prepare("INSERT INTO claims
@@ -176,17 +178,22 @@ try {
     }
     if ($originalEmail !== null) $historyDetails .= "\nOriginal-E-Mail hinterlegt.";
     if ($claimDocuments) $historyDetails .= "\n".count($claimDocuments)." Dokument(e) ohne D-Zuordnung hinterlegt.";
+    if ($partner['saved']) $historyDetails .= "\nPartner für die Auswahlliste übernommen: ".$partnerName;
     log_history($claimId, 'Reklamation erstellt', $historyDetails);
 
     $db->commit();
     $qm8dCommitted = true;
-    flash('success', 'Reklamation wurde erstellt.');
+    flash('success', 'Reklamation wurde erstellt.' . ($partner['saved'] ? ' Der Partner steht jetzt in der Auswahlliste zur Verfügung.' : ''));
     redirect('claim_view.php?id=' . $claimId);
 } catch (Throwable $e) {
     if ($db->inTransaction()) {
         $db->rollBack();
     }
     if (!$qm8dCommitted) qm8d_doc_cleanup($qm8dWritten);
+    if ($e instanceof Qm8dPartnerException) {
+        flash('danger', $e->getMessage());
+        redirect('claim_create.php');
+    }
     if (APP_DEBUG) {
         die('Fehler: ' . e($e->getMessage()));
     }

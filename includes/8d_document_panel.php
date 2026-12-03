@@ -1,6 +1,6 @@
 <?php
 // Variables supplied by claim_view.php, after require_claim_access().
-$qm8dCanChangeDocs = can_edit() && !$claimViewIsClosed && $fileMetaEnabled && qm8d_doc_schema_ready();
+$qm8dCanChangeDocs = ($claimViewCanEdit ?? can_edit()) && !$claimViewIsClosed && $fileMetaEnabled && qm8d_doc_schema_ready();
 $qm8dDocAssigned = count($files)-count($generalImageFiles)-count($generalOtherFiles);
 ?>
 <div class="card mb-4 claimview-card claimview-reveal-target">

@@ -8,6 +8,8 @@ require_once __DIR__ . '/claim_group_helper.php';
 require_once __DIR__ . '/qm_helper.php';
 require_once __DIR__ . '/analytics_access_helper.php';
 require_once __DIR__ . '/claim_responsible_action_helper.php';
+require_once __DIR__ . '/includes/8d_close_review.php';
+require_once __DIR__ . '/includes/8d_partner_catalog.php';
 require_login();
 
 if (!can_edit()) {
@@ -224,13 +226,12 @@ $claimTypes = ['customer', 'supplier', 'internal'];
 $priorities = ['low', 'medium', 'high', 'critical'];
 
 $shortDescription = claim_meta_clean($_POST['short_description'] ?? '');
-$partnerName = claim_meta_clean($_POST['partner_name'] ?? '');
 $claimType = claim_meta_clean($_POST['claim_type'] ?? '');
 $priority = claim_meta_clean($_POST['priority'] ?? '');
 $claimDate = claim_meta_clean($_POST['claim_date'] ?? '');
 
-if ($shortDescription === '' || $partnerName === '' || $claimDate === '') {
-    flash('error', 'Titel, Partner/Bereich und Reklamationsdatum sind Pflichtfelder.');
+if ($shortDescription === '' || $claimDate === '') {
+    flash('error', 'Titel und Reklamationsdatum sind Pflichtfelder.');
     redirect('claim_view.php?id=' . $claimId);
 }
 
@@ -244,102 +245,119 @@ if (!in_array($priority, $priorities, true)) {
     redirect('claim_view.php?id=' . $claimId);
 }
 
-$responsibleUserId = (int)($_POST['responsible_user_id'] ?? 0);
-$responsibleUserId = $responsibleUserId > 0 ? $responsibleUserId : null;
-
-$oldResponsibleUserId = (int)($old['responsible_user_id'] ?? 0);
-$newResponsibleUserId = (int)($responsibleUserId ?? 0);
-$responsibleChangedToNewPerson = $newResponsibleUserId > 0 && $newResponsibleUserId !== $oldResponsibleUserId;
-
-$quantityRaw = claim_meta_clean($_POST['quantity_affected'] ?? '');
-$quantity = $quantityRaw === '' ? null : str_replace(',', '.', $quantityRaw);
-
-$data = [
-    'short_description' => $shortDescription,
-    'claim_type' => $claimType,
-    'priority' => $priority,
-    'partner_name' => $partnerName,
-    'claim_date' => $claimDate,
-    'responsible_user_id' => $responsibleUserId,
-    'article_number' => claim_meta_null_if_empty($_POST['article_number'] ?? ''),
-    'article_name' => claim_meta_null_if_empty($_POST['article_name'] ?? ''),
-    'quantity_affected' => $quantity,
-    'delivery_date' => claim_meta_null_if_empty($_POST['delivery_date'] ?? ''),
-    'source_module' => claim_meta_null_if_empty($_POST['source_module'] ?? ''),
-    'source_number' => claim_meta_null_if_empty($_POST['source_number'] ?? ''),
-    'source_url' => claim_meta_null_if_empty($_POST['source_url'] ?? ''),
-    'problem_description' => claim_meta_null_if_empty($_POST['problem_description'] ?? ''),
-];
-
-/*
- * QM-Felder dürfen nur Rollen ändern, die auch die Auswertung sehen.
- * Bei normalen Mitarbeitern bleiben vorhandene QM-Daten unverändert,
- * selbst wenn manipulierte POST-Werte gesendet werden.
- */
-$claimMetaCanSeeAnalytics = analytics_can_view(current_user());
-
-if ($claimMetaCanSeeAnalytics) {
-    $data['error_category'] = qm_clean_value($_POST, 'error_category');
-    $data['error_pattern'] = qm_clean_value($_POST, 'error_pattern');
-    $data['process_area'] = qm_clean_value($_POST, 'process_area');
-    $data['root_cause_category'] = qm_clean_value($_POST, 'root_cause_category');
-}
-
-$labels = [
-    'short_description' => 'Titel',
-    'claim_type' => 'Art',
-    'priority' => 'Priorität',
-    'partner_name' => 'Partner/Bereich',
-    'claim_date' => 'Reklamationsdatum',
-    'responsible_user_id' => 'Verantwortlich',
-    'article_number' => 'Artikelnummer',
-    'article_name' => 'Artikelbezeichnung',
-    'quantity_affected' => 'Menge betroffen',
-    'delivery_date' => 'Lieferdatum',
-    'source_module' => 'Quelle',
-    'source_number' => 'Quellnummer/Quellenangabe',
-    'source_url' => 'Quell-Link',
-    'problem_description' => 'Problembeschreibung',
-    'error_category' => 'QM Fehlerkategorie',
-    'error_pattern' => 'QM Fehlerbild',
-    'process_area' => 'QM Prozessbereich',
-    'root_cause_category' => 'QM Ursachenkategorie',
-];
-
-$changes = [];
-$sets = [];
-$params = [];
-
-foreach ($data as $column => $newValue) {
-    if (!claim_meta_column_exists($db, 'claims', $column)) {
-        continue;
-    }
-
-    $oldValue = $old[$column] ?? null;
-
-    $oldCompare = (string)($oldValue ?? '');
-    $newCompare = (string)($newValue ?? '');
-
-    if ($oldCompare !== $newCompare) {
-        $sets[] = "{$column} = ?";
-        $params[] = $newValue;
-
-        if ($column === 'responsible_user_id') {
-            $changes[] = $labels[$column] . ': ' . claim_meta_user_label($db, $oldValue ? (int)$oldValue : null) . ' → ' . claim_meta_user_label($db, $newValue ? (int)$newValue : null);
-        } else {
-            $changes[] = $labels[$column] . ' geändert';
-        }
-    }
-}
-
-if (claim_meta_column_exists($db, 'claims', 'updated_at') && $sets) {
-    $sets[] = 'updated_at = NOW()';
-}
-
-$selectedGroupIds = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['group_ids'] ?? [])))));
-
 try {
     $db->beginTransaction();
+    // Dieselbe Sperrreihenfolge wie in der Abschlussfreigabe: erst Fall, dann Review.
+    $lockedStmt = $db->prepare('SELECT * FROM claims WHERE id = ? FOR UPDATE');
+    $lockedStmt->execute([$claimId]);
+    $locked = $lockedStmt->fetch();
+    if (!$locked || !can_access_location_id((int)($locked['standort_id'] ?? 0))) {
+        throw new Qm8dPartnerException('Keine Berechtigung für diesen Standort.');
+    }
+    $old = $locked;
+    $review = qm8d_review_latest($db, $claimId, true);
+    if ($review && $review['state'] === 'approved' && !$review['reopened_at'] && qm8d_review_is_terminal((string)$old['status'])) {
+        throw new Qm8dPartnerException('Freigegebener Fall ist gesperrt. Bitte zuerst begründet wieder öffnen.');
+    }
+    if ($review && $review['state'] === 'pending' && (int)$review['reviewer_user_id'] === (int)current_user()['id']) {
+        throw new Qm8dPartnerException('Während deiner Abschlussprüfung kannst du den Fall nicht bearbeiten. Bitte gegebenenfalls zurückgeben.');
+    }
+    $partner = qm8d_partner_resolve($db, $_POST, (int)($old['standort_id'] ?? 0), $claimType, (int)current_user()['id'], $old);
+    $partnerName = $partner['name'];
+
+    $responsibleUserId = (int)($_POST['responsible_user_id'] ?? 0);
+    $responsibleUserId = $responsibleUserId > 0 ? $responsibleUserId : null;
+
+    $oldResponsibleUserId = (int)($old['responsible_user_id'] ?? 0);
+    $newResponsibleUserId = (int)($responsibleUserId ?? 0);
+    $responsibleChangedToNewPerson = $newResponsibleUserId > 0 && $newResponsibleUserId !== $oldResponsibleUserId;
+
+    $quantityRaw = claim_meta_clean($_POST['quantity_affected'] ?? '');
+    $quantity = $quantityRaw === '' ? null : str_replace(',', '.', $quantityRaw);
+
+    $data = [
+        'short_description' => $shortDescription,
+        'claim_type' => $claimType,
+        'priority' => $priority,
+        'partner_name' => $partnerName,
+        'claim_date' => $claimDate,
+        'responsible_user_id' => $responsibleUserId,
+        'article_number' => claim_meta_null_if_empty($_POST['article_number'] ?? ''),
+        'article_name' => claim_meta_null_if_empty($_POST['article_name'] ?? ''),
+        'quantity_affected' => $quantity,
+        'delivery_date' => claim_meta_null_if_empty($_POST['delivery_date'] ?? ''),
+        'source_module' => claim_meta_null_if_empty($_POST['source_module'] ?? ''),
+        'source_number' => claim_meta_null_if_empty($_POST['source_number'] ?? ''),
+        'source_url' => claim_meta_null_if_empty($_POST['source_url'] ?? ''),
+        'problem_description' => claim_meta_null_if_empty($_POST['problem_description'] ?? ''),
+    ];
+
+    /*
+     * QM-Felder dürfen nur Rollen ändern, die auch die Auswertung sehen.
+     * Bei normalen Mitarbeitern bleiben vorhandene QM-Daten unverändert,
+     * selbst wenn manipulierte POST-Werte gesendet werden.
+     */
+    $claimMetaCanSeeAnalytics = analytics_can_view(current_user());
+
+    if ($claimMetaCanSeeAnalytics) {
+        $data['error_category'] = qm_clean_value($_POST, 'error_category');
+        $data['error_pattern'] = qm_clean_value($_POST, 'error_pattern');
+        $data['process_area'] = qm_clean_value($_POST, 'process_area');
+        $data['root_cause_category'] = qm_clean_value($_POST, 'root_cause_category');
+    }
+
+    $labels = [
+        'short_description' => 'Titel',
+        'claim_type' => 'Art',
+        'priority' => 'Priorität',
+        'partner_name' => 'Partner/Bereich',
+        'claim_date' => 'Reklamationsdatum',
+        'responsible_user_id' => 'Verantwortlich',
+        'article_number' => 'Artikelnummer',
+        'article_name' => 'Artikelbezeichnung',
+        'quantity_affected' => 'Menge betroffen',
+        'delivery_date' => 'Lieferdatum',
+        'source_module' => 'Quelle',
+        'source_number' => 'Quellnummer/Quellenangabe',
+        'source_url' => 'Quell-Link',
+        'problem_description' => 'Problembeschreibung',
+        'error_category' => 'QM Fehlerkategorie',
+        'error_pattern' => 'QM Fehlerbild',
+        'process_area' => 'QM Prozessbereich',
+        'root_cause_category' => 'QM Ursachenkategorie',
+    ];
+
+    $changes = [];
+    $sets = [];
+    $params = [];
+
+    foreach ($data as $column => $newValue) {
+        if (!claim_meta_column_exists($db, 'claims', $column)) {
+            continue;
+        }
+
+        $oldValue = $old[$column] ?? null;
+
+        $oldCompare = (string)($oldValue ?? '');
+        $newCompare = (string)($newValue ?? '');
+
+        if ($oldCompare !== $newCompare) {
+            $sets[] = "{$column} = ?";
+            $params[] = $newValue;
+
+            if ($column === 'responsible_user_id') {
+                $changes[] = $labels[$column] . ': ' . claim_meta_user_label($db, $oldValue ? (int)$oldValue : null) . ' → ' . claim_meta_user_label($db, $newValue ? (int)$newValue : null);
+            } else {
+                $changes[] = $labels[$column] . ' geändert';
+            }
+        }
+    }
+
+    if (claim_meta_column_exists($db, 'claims', 'updated_at') && $sets) {
+        $sets[] = 'updated_at = NOW()';
+    }
+
+    $selectedGroupIds = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['group_ids'] ?? [])))));
 
     if ($sets) {
         $params[] = $claimId;
@@ -396,6 +414,7 @@ try {
                 : '');
     }
 
+    if ($partner['saved']) $changes[] = 'Partner für die Auswahlliste übernommen: ' . $partnerName;
     if ($changes) {
         $history = $db->prepare('INSERT INTO claim_history (claim_id, user_id, action, details, created_at) VALUES (?, ?, ?, ?, NOW())');
         $history->execute([
@@ -436,7 +455,7 @@ try {
         $db->rollBack();
     }
 
-    flash('error', defined('APP_DEBUG') && APP_DEBUG ? $e->getMessage() : 'Stammdaten konnten nicht gespeichert werden.');
+    flash('error', $e instanceof Qm8dPartnerException ? $e->getMessage() : (defined('APP_DEBUG') && APP_DEBUG ? $e->getMessage() : 'Stammdaten konnten nicht gespeichert werden.'));
 }
 
 redirect('claim_view.php?id=' . $claimId);

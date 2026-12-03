@@ -1,0 +1,27 @@
+8D-RECLAIMER v1.6.3 – Partner-Stammdatenverwaltung
+Stand: 03.12.2026
+
+Voraussetzung: v1.6.2 und SQL 09 bereits installiert. Dieses Programmupdate enthält 4 PHP-Dateien. Die SQL-Erweiterung 10 ist separat verfügbar. Die Abschlussfreigabe (inkl. Stellvertretung), der Report ohne Unterschriften und das Partner-Dropdown bleiben erhalten.
+
+INSTALLATION
+1. Datenbank und die zu ersetzenden Programmdateien sichern. Im Wartungsfenster zunächst in phpMyAdmin die Reclaimer-Datenbank auswählen.
+2. 10_8d_partner_verwaltung.sql einmalig importieren. Die Spalten active, merged_into_id und revision sowie die Tabelle qm8d_partner_audit müssen anschließend vorhanden sein. Bereits vorhandene Partner sind standardmäßig aktiv. Bei einem abgebrochenen Import nicht blind erneut ausführen, sondern Schema prüfen.
+3. Programm-ZIP v1.6.3 im Hauptverzeichnis entpacken; includes/ beibehalten, keine Ordner komplett löschen.
+4. Seite neu laden. Administration > Partner-Stammdaten öffnen. Nur Administratoren dürfen diese Verwaltung verwenden.
+5. Funktionstest mit Testpartnern: anlegen, umbenennen, deaktivieren, reaktivieren, zwei Partner zusammenführen, Dropdown bei neuer Reklamation prüfen. Prüfen, dass ein bestehender Bericht unverändert bleibt.
+
+FUNKTION
+- Partnerlisten nach Standort und Reklamationsart getrennt, Such- und Statusfilter.
+- Neue Stammdaten auch direkt in der Administration anlegen.
+- Deaktivierung blendet einen Namen aus dem Dropdown aus; historische Reklamationen bleiben unverändert. Freitext für einen einmaligen Vorgang bleibt möglich. Eine erneute dauerhafte Übernahme eines deaktivierten Namens wird gesperrt.
+- Umbenennen: frühere Schreibweisen bleiben als Alias erhalten (bei reiner Groß-/Kleinschreibungsänderung genügt derselbe Normalisierungsschlüssel). Bei einem neuen Namen wird eine neue Katalog-ID erzeugt und die alte ID zum Alias. Bereits verwendete Namen sind reserviert.
+- Zusammenführen: Quelle und ihre bisherigen Aliase werden dem aktiven Ziel desselben Standorts und Typs zugeordnet. Die Quelle verschwindet aus der Auswahl. Die Zusammenführung ist bewusst keine automatische Umschreibung von Reklamationen und kann nicht per Knopfdruck rückgängig gemacht werden. Vorher sichern und bewusst bestätigen.
+- Reklamationszahlen werden über Standort, Art und normalisierte Namen einschließlich Alias ermittelt. Es gibt keine feste Partner-ID in claims; gleichnamige historische Freitexte werden mitgezählt. Nicht zuordenbare Fälle werden getrennt angezeigt. Die Kennzahlen oben beziehen sich auf den gewählten Standort, nicht auf den Suchfilter.
+- Verwaltungsänderungen werden mit Benutzer und Zeitpunkt protokolliert.
+- Keine neuen Trigger. SQL 07–09 nicht erneut ausführen. Die bestehenden Schutz-Trigger und Freigabe-Tabellen werden nicht verändert.
+
+PRÜFUNG
+4 PHP-Dateien: Syntaxprüfung bestanden. 48 simulierte PHP-Tests und 13 Browser-Tests für das bestehende Partner-Widget bestanden. Kein realer MySQL-/MariaDB-Server im Test verfügbar; SQL-Import und integrierte Administration im Testsystem prüfen. Live-Dateien sind nicht direkt abgeglichen.
+
+GITHUB
+Das separate kumulative Git-ZIP enthält die letzten ausgelieferten Programmstände ab v1.5.1 bis v1.6.3 (neueste Version überschreibt ältere Dateien) plus Migrationen und Dokumentation. Es dient der Versionierung und nicht der erneuten SQL-Installation. GitHub-Stand vom 03.12.2026: v1.5.1 bereits vorhanden; v1.6-Dateien fehlten. Direkter Connector-Push ist nicht möglich. Vor Veröffentlichung sicherstellen, dass das Repository privat oder die Veröffentlichung autorisiert ist; Code kann interne Bezeichnungen enthalten. Die lokale Datenbankkennung aus dem KAS-Hotfix wird im Git-Paket nicht veröffentlicht, nur eine Vorlage. Keine Produktivdaten, keine config.php und keine Datenbank-Dumps enthalten.

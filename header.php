@@ -58,6 +58,8 @@ $adminPages = [
     'user_form.php',
     'locations.php',
     '8d_catalog_admin.php',
+    'close_review_admin.php',
+    'partner_catalog_admin.php',
     'location_save.php',
     'groups.php',
     'group_form.php',
@@ -917,6 +919,9 @@ $adminPages = [
                 <ul class="navbar-nav me-auto mb-2 mb-xl-0">
                     <li class="nav-item"><a class="nav-link<?= nav_active('dashboard.php', $currentPage) ?>" href="dashboard.php">Dashboard</a></li>
                     <li class="nav-item"><a class="nav-link<?= nav_active('claims.php', $currentPage) ?>" href="claims.php">Reklamationen</a></li>
+                    <?php if (can_edit()): ?>
+                        <li class="nav-item"><a class="nav-link<?= nav_active('close_reviews.php', $currentPage) ?>" href="close_reviews.php">Freigaben</a></li>
+                    <?php endif; ?>
                     <?php if (can_view_analytics_nav($user)): ?>
                         <li class="nav-item"><a class="nav-link<?= nav_active('auswertungen.php', $currentPage) ?>" href="auswertungen.php">Auswertung</a></li>
                     <?php endif; ?>
@@ -956,6 +961,8 @@ $adminPages = [
                                 <li><a class="dropdown-item<?= nav_active_any(['users.php', 'user_form.php'], $currentPage) ?>" href="users.php">Benutzer</a></li>
                                 <li><a class="dropdown-item<?= nav_active('locations.php', $currentPage) ?>" href="locations.php">Standorte</a></li>
                                 <li><a class="dropdown-item<?= nav_active('8d_catalog_admin.php', $currentPage) ?>" href="8d_catalog_admin.php">Standorte &amp; Fehlerkataloge</a></li>
+                                <li><a class="dropdown-item<?= nav_active('close_review_admin.php', $currentPage) ?>" href="close_review_admin.php">Abschlussfreigabe je Standort</a></li>
+                                <li><a class="dropdown-item<?= nav_active('partner_catalog_admin.php', $currentPage) ?>" href="partner_catalog_admin.php">Partner-Stammdaten</a></li>
                                 <li><a class="dropdown-item<?= nav_active_any(['groups.php', 'group_form.php', 'group_save.php', 'group_delete.php'], $currentPage) ?>" href="groups.php">Gruppen</a></li>
                                 <li><a class="dropdown-item<?= nav_active('action_escalation_run.php', $currentPage) ?>" href="action_escalation_run.php">Ampel-Eskalation</a></li>
                                 <li><a class="dropdown-item<?= nav_active('audit_log.php', $currentPage) ?>" href="audit_log.php">Änderungsprotokoll</a></li>
