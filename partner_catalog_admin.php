@@ -62,7 +62,7 @@ function qm8d_pa_hidden(array $row,int $site): void { ?>
 require __DIR__.'/header.php';
 ?>
 <div class="container-fluid py-3">
-    <div class="mb-3"><div class="small text-muted">Administration · 8D v1.6.3</div><h1 class="h3 fw-bold mb-1">Partner-Stammdaten</h1><p class="text-muted mb-0">Kunden, Lieferanten und interne Bereiche je Standort zentral verwalten.</p></div>
+    <div class="mb-3"><div class="small text-muted">Administration · 8D v1.6.4</div><h1 class="h3 fw-bold mb-1">Partner-Stammdaten</h1><p class="text-muted mb-0">Kunden, Lieferanten und interne Bereiche je Standort zentral verwalten.</p></div>
     <?php if (!$ready): ?><div class="alert alert-warning">Partnerverwaltung noch nicht installiert. Bitte SQL 09 und 10 ausführen.</div>
     <?php elseif (!$site): ?><div class="alert alert-warning">Keine Standorte eingerichtet.</div>
     <?php elseif ($readError): ?><div class="alert alert-danger">Partnerliste konnte nicht vollständig geladen werden. Bitte Datenbank prüfen.</div>
@@ -82,6 +82,7 @@ require __DIR__.'/header.php';
         <div class="col-md-1"><button class="btn btn-primary w-100">Filtern</button></div>
       </form>
     </div></div>
+    <div class="card mb-3"><div class="card-body d-flex flex-wrap align-items-center justify-content-between gap-2"><div><h2 class="h6 fw-bold mb-1">Partner aus bestehenden Reklamationen</h2><p class="small text-muted mb-0">Vorhandene Freitextnamen prüfen und ohne Änderungen an alten Fällen übernehmen.</p></div><a class="btn btn-outline-primary" href="partner_catalog_import.php?<?= e(http_build_query(['site'=>$site,'type'=>$type?:'customer'])) ?>">Partner übernehmen</a></div></div>
     <div class="card mb-3"><div class="card-body"><h2 class="h6 fw-bold">Neuen Partner anlegen</h2>
       <form method="post" class="row g-2 align-items-end"><?= csrf_field() ?><input type="hidden" name="site" value="<?= $site ?>"><input type="hidden" name="operation" value="create">
         <div class="col-md-3"><label class="form-label">Art</label><select class="form-select" name="type" required><?php foreach(['customer','supplier','internal'] as $t): ?><option value="<?= $t ?>" <?= $type===$t?'selected':'' ?>><?= e(qm8d_pa_type_label($t)) ?></option><?php endforeach; ?></select></div>
@@ -103,7 +104,7 @@ require __DIR__.'/header.php';
         </details></td></tr>
       <?php endforeach; ?></tbody></table></div>
     </div></div>
-    <div class="card"><div class="card-body"><h2 class="h6 fw-bold">Letzte Verwaltungsänderungen · Standort</h2><?php if (!$audit): ?><p class="text-muted mb-0">Noch keine Änderungen protokolliert.</p><?php else: ?><div class="table-responsive"><table class="table table-sm"><thead><tr><th>Zeitpunkt</th><th>Benutzer</th><th>Aktion</th><th>Partner</th></tr></thead><tbody><?php foreach($audit as $a): ?><tr><td><?= e((string)$a['created_at']) ?></td><td><?= e((string)($a['actor_name']??('ID '.$a['actor_user_id']))) ?></td><td><?= e(['create'=>'Angelegt','rename'=>'Umbenannt','merge'=>'Zusammengeführt','enable'=>'Reaktiviert','disable'=>'Deaktiviert'][$a['operation']]??(string)$a['operation']) ?></td><td><?= e((string)($a['old_name']??'')) ?><?= $a['old_name']!==null && $a['old_name']!==$a['new_name']?' → ':'' ?><?= $a['old_name']!==$a['new_name']?e((string)$a['new_name']):'' ?></td></tr><?php endforeach; ?></tbody></table></div><?php endif; ?></div></div>
+    <div class="card"><div class="card-body"><h2 class="h6 fw-bold">Letzte Verwaltungsänderungen · Standort</h2><?php if (!$audit): ?><p class="text-muted mb-0">Noch keine Änderungen protokolliert.</p><?php else: ?><div class="table-responsive"><table class="table table-sm"><thead><tr><th>Zeitpunkt</th><th>Benutzer</th><th>Aktion</th><th>Partner</th></tr></thead><tbody><?php foreach($audit as $a): ?><tr><td><?= e((string)$a['created_at']) ?></td><td><?= e((string)($a['actor_name']??('ID '.$a['actor_user_id']))) ?></td><td><?= e(['create'=>'Angelegt','import'=>'Importiert','rename'=>'Umbenannt','merge'=>'Zusammengeführt','enable'=>'Reaktiviert','disable'=>'Deaktiviert'][$a['operation']]??(string)$a['operation']) ?></td><td><?= e((string)($a['old_name']??'')) ?><?= $a['old_name']!==null && $a['old_name']!==$a['new_name']?' → ':'' ?><?= $a['old_name']!==$a['new_name']?e((string)$a['new_name']):'' ?></td></tr><?php endforeach; ?></tbody></table></div><?php endif; ?></div></div>
     <?php endif; ?>
 </div>
 <?php require __DIR__.'/footer.php'; ?>

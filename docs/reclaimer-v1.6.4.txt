@@ -1,0 +1,22 @@
+8D-Reclaimer v1.6.4 – Partnerimport
+Voraussetzung: installiertes v1.6.3 einschließlich SQL 09 und 10.
+Keine neue SQL-Migration, keine neuen Trigger.
+
+1. Bestehende partner_catalog_admin.php sichern; bei eigenen lokalen Anpassungen vor dem Austausch abgleichen.
+2. Die vier Programmdateien unter Beibehaltung der Ordnerstruktur in das Reclaimer-Hauptverzeichnis kopieren.
+3. Als Administrator Administration > Partner-Stammdaten > Partner übernehmen öffnen.
+4. Standort und Reklamationsart wählen. Vorschläge prüfen, auswählen, Übernahme bestätigen.
+5. In der Partnerverwaltung und beim Anlegen einer Reklamation prüfen, ob der neue Name auswählbar ist.
+6. Import erneut öffnen: übernommene Namen dürfen nicht nochmals angeboten werden.
+
+Die häufigste normalisierte Schreibweise wird vorgeschlagen. Identische Namen, auch deaktivierte und zusammengeführte Einträge, werden übersprungen. Ähnlichkeitshinweise (u.a. VW/Volkswagen und Satzzeichen) sind keine automatische Dublettenentscheidung. Es werden nur ausgewählte Namen aus tatsächlich vorhandenen Reklamationen des gewählten Standorts und Typs angelegt, max. 100 pro Durchlauf. Reklamationen ohne Standort oder mit ungültigem Namen werden nicht automatisch übernommen. Bestehende claims-Datensätze werden niemals geändert. Die Übernahme wird in qm8d_partner_audit protokolliert.
+
+Prüfung: 3 PHP-Syntaxprüfungen, 1 JS-Syntaxprüfung, 16 lokale Regeltests. Kein echter MySQL-/MariaDB- oder Browser-Integrationstest möglich. Vor produktivem Einsatz Testimport durchführen. Bei Fehlern die gesicherte Admin-Datei zurückkopieren und die neuen Importdateien entfernen. Bereits importierte Stammdaten bleiben erhalten und können über die Partnerverwaltung deaktiviert werden.
+
+GitHub (wenn v1.6.3 bereits im lokalen Repository liegt):
+cd "C:\8D REport\8D_Reklamation"
+git add -- partner_catalog_admin.php partner_catalog_import.php includes/8d_partner_import.php assets/8d-partner-import.js
+git --no-pager diff --cached --check
+git --no-pager diff --cached --stat
+git commit -m "v1.6.4 - Partnerimport aus bestehenden Reklamationen"
+Nach Sicherheitsprüfung und Freigabe der Repository-Sichtbarkeit: git push origin main
