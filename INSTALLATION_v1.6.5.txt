@@ -1,0 +1,33 @@
+TPO 8D-Reclaimer v1.6.5 – Betriebsnummern / Leistungsbereiche
+03.12.2026 | Grundlage: Kopie von Mappe2.xlsx, Blatt „aktive Betriebsnummern“, Stand 14.10.2026.
+
+Lieferumfang
+- 8d_catalog_admin.php (aktualisiert)
+- includes/8d_extension.php (aktualisiert)
+- 8d_business_import.php (neu; nur Administratoren)
+- includes/8d_business_import.php (neu)
+- includes/8d_business_source.php (neu; 12 Betriebe, 28 Leistungsbereiche)
+- sql/11_8d_betriebsnummern.sql
+
+Installation
+1. Datenbank und beide zu ersetzenden PHP-Dateien sichern. Die Ausgangsdateien stimmen mit dem beim Erstellen gelesenen GitHub-Stand überein. Falls lokal weitere Änderungen vorliegen, diese zuerst abgleichen.
+2. In phpMyAdmin die Reclaimer-Datenbank auswählen. SHOW COLUMNS FROM qm8d_service_areas LIKE 'business_code'; ausführen. Nur falls die Spalte noch nicht vorhanden ist, SQL 11 einmalig ausführen. Die Migration ändert keine bestehenden Reklamationen und benötigt keine neuen Trigger.
+3. Die fünf PHP-Dateien entsprechend der Ordnerstruktur in den Reclaimer-Hauptordner hochladen. SQL und diese Anleitung müssen nicht in das öffentliche Webverzeichnis kopiert werden.
+4. Administration → Standorte & Fehlerkataloge → Betriebsnummern übernehmen öffnen.
+5. Die vorgeschlagenen 12 Werkzuordnungen und Berechtigungsstandorte prüfen. Neue Werke/Standorte können im Import gemeinsam angelegt werden; bereits vorhandene Zuordnungen bleiben bestehen. Ist eine Zuordnung nicht eindeutig, Zielwerk ausdrücklich wählen oder den Betrieb überspringen und später erneut importieren. Frankfurt/Bayer IPH und Topas Leuna/BASF werden nicht automatisch gleichgesetzt. Bestätigung ankreuzen und importieren.
+6. Importergebnis kontrollieren. Summe aus neu + Nummer ergänzt + vorhanden + übersprungen muss 28 ergeben. Inaktive vorhandene Leistungsbereiche werden nicht reaktiviert. Bei Konflikten wird die gesamte Importtransaktion zurückgerollt.
+7. Für neu angelegte Berechtigungsstandorte Benutzerrechte unter Administration → Benutzer/Standorte einrichten und Hauptprüfer/Stellvertreter unter Abschlussfreigabe je Standort festlegen. Diese Berechtigungen werden niemals automatisch vergeben. Nicht zugeordnete Werke erscheinen nicht in der Erfassung.
+8. Fehlerkategorien für neue Werke prüfen. Als Ausgangswert werden wie im bisherigen Admin-Modul die Alt-Kategorien aktiviert. Keine bisherigen Fehlerkategorien werden geändert.
+9. Neue Reklamation öffnen, Standort auswählen und die Leistungsbereichsauswahl kontrollieren (z. B. „1-077-0098 · Freimessen/Projektauftrag“). Auch die nachträgliche Bearbeitung prüfen.
+
+Datenregeln
+- business_code ist die Betriebsnummer, nicht der technische Schlüssel und nicht das Standortkürzel. 28 Tätigkeiten, 26 verschiedene Betriebsnummern. TOPAS Oberhausen: 1-016-0005 zweimal; Bayer Bergkamen: 1-059-0086 zweimal. Die Tätigkeiten bleiben getrennt.
+- Eindeutig namensgleiche vorhandene Bereiche erhalten die Nummer, ihre IDs und Namen bleiben gleich. Bestehende abweichende Nummern werden nicht überschrieben; mehrdeutige Namen müssen in der Verwaltung geklärt werden. Ähnliche, aber nicht identische Namen werden nicht automatisch zusammengeführt. Ältere, in der Liste fehlende Bereiche bleiben erhalten; keine automatische Deaktivierung.
+- Excel-Bezeichnungen wurden bis auf Leerraum unverändert übernommen, auch die Schreibweisen „Großbeinde“ und „Pflanzenschutzmitttel“. Bei Bedarf können diese im Admin-Bereich korrigiert werden.
+- Erfassungs- und Bearbeitungsauswahl zeigen Nummer + Name; bestehende Berichtsinhalte werden nicht umgeschrieben. Ein wiederholter Import derselben unveränderten Daten ist vorgesehen. Nach manuellen Umbenennungen vorher die Zuordnung prüfen.
+- Keine vorhandenen Fälle, Freigaben, Benutzerrechte oder Partner-Stammdaten werden verändert. Kein Mapping wird umgehängt.
+
+Prüfstatus
+5 PHP-Dateien mit php -l geprüft. 80 lokale Prüfungen der Quelldaten, Nummern, Bereichszuordnung und Standortvorschläge bestanden. 28 Quellzeilen mit dem tatsächlich eingelesenen Excel-Blatt abgeglichen. Der MySQL-/MariaDB-Integrationstest auf dem produktiven Datenbankserver steht aus. Installation zuerst im Testsystem.
+
+GitHub: Der interne Betriebsnummernkatalog enthält Unternehmensdaten. Die Datei includes/8d_business_source.php nicht in das bisher öffentliche Repository pushen. Für eine vollständige Versionssicherung zuerst die Repository-Sichtbarkeit und Freigabe prüfen.

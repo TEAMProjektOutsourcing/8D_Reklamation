@@ -7,6 +7,7 @@ require_once __DIR__.'/includes/8d_extension.php';
 require_login();
 if (!is_admin()) {http_response_code(403);exit('Zugriff verweigert.');}
 $db = pdo();
+$businessCodeReady = eightd_business_code_ready($db);
 $error = '';
 $success = '';
 $permissionLocations = user_allowed_locations((int)current_user()['id']);
@@ -57,10 +58,20 @@ if ($_SERVER['REQUEST_METHOD']==='POST') {
                 $name=admin_field('name');
                 $code=admin_field('code',80);
                 if (!preg_match('/^[a-z0-9_\-]+$/',$code)) {throw new InvalidArgumentException('Code nur klein a-z, 0-9, _ und -.');}
-                $db->prepare('INSERT INTO qm8d_service_areas(site_id,code,name) VALUES (?,?,?)')->execute([$siteId,$code,$name]);
+                if ($businessCodeReady) {
+                    $businessCode = eightd_business_code_value($_POST['business_code'] ?? '');
+                    $db->prepare('INSERT INTO qm8d_service_areas(site_id,code,name,business_code) VALUES (?,?,?,?)')->execute([$siteId,$code,$name,$businessCode]);
+                } else {
+                    $db->prepare('INSERT INTO qm8d_service_areas(site_id,code,name) VALUES (?,?,?)')->execute([$siteId,$code,$name]);
+                }
                 break;
             case 'rename_area':
-                $db->prepare('UPDATE qm8d_service_areas SET name=? WHERE id=?')->execute([admin_field('name'),$id]);
+                if ($businessCodeReady && array_key_exists('business_code',$_POST)) {
+                    $businessCode = eightd_business_code_value($_POST['business_code']);
+                    $db->prepare('UPDATE qm8d_service_areas SET name=?,business_code=? WHERE id=?')->execute([admin_field('name'),$businessCode,$id]);
+                } else {
+                    $db->prepare('UPDATE qm8d_service_areas SET name=? WHERE id=?')->execute([admin_field('name'),$id]);
+                }
                 break;
             case 'toggle_area':
                 $db->prepare('UPDATE qm8d_service_areas SET active=NOT active WHERE id=?')->execute([$id]);
@@ -120,7 +131,7 @@ if ($_SERVER['REQUEST_METHOD']==='POST') {
 }
 $sites=eightd_rows($db,'SELECT id,code,name,active FROM qm8d_site_units ORDER BY sort_order,name');
 $locationMap=[]; foreach(eightd_site_location_map($db) as $r) $locationMap[(int)$r['site_id']]=(int)$r['standort_id'];
-$areas=eightd_rows($db,'SELECT a.id,a.site_id,a.code,a.name,a.active,s.name AS site_name FROM qm8d_service_areas a JOIN qm8d_site_units s ON s.id=a.site_id ORDER BY s.sort_order,a.id');
+$areas=eightd_rows($db,'SELECT a.id,a.site_id,a.code,a.name,a.active,'.($businessCodeReady?'a.business_code':'NULL AS business_code').',s.name AS site_name FROM qm8d_service_areas a JOIN qm8d_site_units s ON s.id=a.site_id ORDER BY s.sort_order,s.name,a.id');
 $cats=eightd_rows($db,'SELECT code,name FROM qm8d_error_categories WHERE active=1 ORDER BY sort_order,name');
 $patterns=eightd_rows($db,'SELECT code,name,category_code,active FROM qm8d_error_patterns ORDER BY category_code,sort_order,name');
 $processes=eightd_rows($db,'SELECT code,name,active FROM qm8d_process_areas ORDER BY sort_order,name');
@@ -133,15 +144,18 @@ require __DIR__.'/header.php';
 <div class="card mb-3"><div class="card-body"><h1 class="h3">8D · Standorte, Bereiche und Fehlerkategorien</h1><p class="text-muted">Deaktivieren statt löschen: Historische Reklamationen bleiben auswertbar. Werke werden einmalig einem bestehenden Berechtigungsstandort zugeordnet. Bestehende Benutzerrechte und Fälle werden nicht verändert.</p>
 <?php if($error): ?><div class="alert alert-danger"><?= x($error) ?></div><?php endif; ?>
 <?php if($success): ?><div class="alert alert-success"><?= x($success) ?></div><?php endif; ?>
+<?php if($businessCodeReady): ?>
+<div class="border rounded p-3 mb-4 d-flex flex-wrap justify-content-between align-items-center gap-2"><div><h2 class="h5 mb-1">Betriebsnummern / Leistungsbereiche</h2><p class="small text-muted mb-0">Die Betriebsnummer ist eine fachliche Kennung. Sie darf für mehrere verschiedene Tätigkeiten verwendet werden.</p></div><a class="btn btn-primary" href="8d_business_import.php">Betriebsnummern übernehmen</a></div>
+<?php else: ?><div class="alert alert-warning">Betriebsnummern noch nicht installiert. Bitte SQL-Migration 11 ausführen.</div><?php endif; ?>
 <div class="border rounded p-3 mb-4"><h2 class="h5">Standort / Unternehmen · Berechtigungszuordnung</h2><p class="small text-muted">Nur eindeutig zugeordnete Werke erscheinen in der neuen Erfassung. Pro Werk genau ein Berechtigungsstandort und umgekehrt. Bei neuen Werken zuerst den Berechtigungsstandort in der bisherigen Standortverwaltung anlegen. Änderungen wirken nur auf neue Fälle; bestehende Fälle behalten ihre Zugriffsrechte.</p>
 <?php foreach($sites as $s): ?><form method="post" class="row g-2 align-items-center mb-2"><?= csrf_field() ?><input type="hidden" name="action" value="map_site"><input type="hidden" name="site_id" value="<?= (int)$s['id'] ?>"><div class="col-md-4 fw-semibold"><?= x($s['name']) ?></div><div class="col-md-5"><select class="form-select" name="standort_id" required><option value="">Nicht zugeordnet / auswählen</option><?php foreach($permissionLocations as $loc): ?><option value="<?= (int)$loc['id'] ?>" <?= ($locationMap[(int)$s['id']]??0)===(int)$loc['id']?'selected':'' ?>><?= x((string)($loc['kuerzel']??'').' · '.(string)$loc['name']) ?></option><?php endforeach; ?></select></div><div class="col-md-3"><button class="btn btn-outline-primary">Zuordnen</button></div></form><?php endforeach; ?></div>
 <div class="row g-3">
 <div class="col-lg-6"><h2 class="h5">Werk hinzufügen</h2><form method="post" class="row g-2"><?=csrf_field()?><input type="hidden" name="action" value="add_site"><div class="col-sm-4"><input class="form-control" name="code" placeholder="code_klein" required></div><div class="col-sm-5"><input class="form-control" name="name" placeholder="Standortname" required></div><div class="col-sm-3"><button class="btn btn-primary w-100">Anlegen</button></div></form>
 <h2 class="h5 mt-4">Standorte</h2>
 <?php foreach($sites as $s): ?><div class="row g-2 align-items-center mb-2"><div class="col-8"><form method="post" class="d-flex gap-1"><?=csrf_field()?><input type="hidden" name="action" value="rename_site"><input type="hidden" name="id" value="<?= (int)$s['id'] ?>"><input class="form-control" name="name" value="<?= x($s['name']) ?>" required><button class="btn btn-outline-primary btn-sm">Name</button></form></div><div class="col-4"><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="toggle_site"><input type="hidden" name="id" value="<?= (int)$s['id'] ?>"><button class="btn btn-sm <?= $s['active']?'btn-outline-warning':'btn-outline-success' ?>"><?= $s['active']?'Deaktivieren':'Aktivieren' ?></button></form></div></div><?php endforeach; ?></div>
-<div class="col-lg-6"><h2 class="h5">Leistungsbereich hinzufügen</h2><form method="post" class="row g-2"><?=csrf_field()?><input type="hidden" name="action" value="add_area"><div class="col-12"><select class="form-select" name="site_id" required><?php foreach($sites as $s): ?><option value="<?= (int)$s['id'] ?>"><?= x($s['name']) ?></option><?php endforeach; ?></select></div><div class="col-sm-4"><input name="code" class="form-control" placeholder="bereich_code" required></div><div class="col-sm-5"><input name="name" class="form-control" placeholder="Bereichsname" required></div><div class="col-sm-3"><button class="btn btn-primary w-100">Anlegen</button></div></form>
+<div class="col-lg-6"><h2 class="h5">Leistungsbereich hinzufügen</h2><form method="post" class="row g-2"><?=csrf_field()?><input type="hidden" name="action" value="add_area"><div class="col-12"><select class="form-select" name="site_id" required><?php foreach($sites as $s): ?><option value="<?= (int)$s['id'] ?>"><?= x($s['name']) ?></option><?php endforeach; ?></select></div><div class="col-sm-4"><input name="code" class="form-control" placeholder="Technischer Code" required></div><?php if($businessCodeReady): ?><div class="col-sm-4"><input name="business_code" class="form-control" placeholder="1-077-0098" maxlength="20" aria-label="Betriebsnummer (optional)"></div><?php endif; ?><div class="col-sm-<?= $businessCodeReady?'4':'5' ?>"><input name="name" class="form-control" placeholder="Bereichsname" required></div><div class="col-12"><button class="btn btn-primary">Anlegen</button></div></form>
 <h2 class="h5 mt-4">Leistungsbereiche</h2>
-<?php foreach($areas as $a): ?><div class="row g-2 align-items-center mb-2"><div class="col-12"><small class="text-muted"><?= x($a['site_name']) ?></small></div><div class="col-8"><form method="post" class="d-flex gap-1"><?=csrf_field()?><input type="hidden" name="action" value="rename_area"><input type="hidden" name="id" value="<?= (int)$a['id'] ?>"><input class="form-control" name="name" value="<?=x($a['name'])?>"><button class="btn btn-outline-primary btn-sm">Name</button></form></div><div class="col-4"><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="toggle_area"><input type="hidden" name="id" value="<?= (int)$a['id'] ?>"><button class="btn btn-sm <?= $a['active']?'btn-outline-warning':'btn-outline-success' ?>"><?= $a['active']?'Deaktivieren':'Aktivieren' ?></button></form></div></div><?php endforeach; ?></div>
+<?php foreach($areas as $a): ?><div class="row g-2 align-items-center mb-2"><div class="col-12"><small class="text-muted"><?= x($a['site_name']) ?> · <?= x($a['code']) ?></small></div><div class="col-8"><form method="post" class="d-flex flex-wrap gap-1"><?=csrf_field()?><input type="hidden" name="action" value="rename_area"><input type="hidden" name="id" value="<?= (int)$a['id'] ?>"><input class="form-control" name="name" value="<?=x($a['name'])?>" required aria-label="Leistungsbereich"><?php if($businessCodeReady): ?><input class="form-control" name="business_code" value="<?=x((string)$a['business_code'])?>" maxlength="20" placeholder="Betriebsnummer" aria-label="Betriebsnummer"><?php endif; ?><button class="btn btn-outline-primary btn-sm">Speichern</button></form></div><div class="col-4"><form method="post"><?=csrf_field()?><input type="hidden" name="action" value="toggle_area"><input type="hidden" name="id" value="<?= (int)$a['id'] ?>"><button class="btn btn-sm <?= $a['active']?'btn-outline-warning':'btn-outline-success' ?>"><?= $a['active']?'Deaktivieren':'Aktivieren' ?></button></form></div></div><?php endforeach; ?></div>
 </div></div></div>
 <div class="card mb-4"><div class="card-body"><h2 class="h5">Fehlerkategorien je Werk freigeben</h2><p class="text-muted">Bei der Reklamationserfassung werden nur die hier freigegebenen Kategorien und dazu passenden Fehlerbilder gezeigt.</p>
 <?php foreach($sites as $s): ?><details class="border rounded p-3 mb-2"><summary class="fw-bold"><?= x($s['name']) ?></summary><form method="post" class="mt-3"><?=csrf_field()?><input type="hidden" name="action" value="site_categories"><input type="hidden" name="site_id" value="<?= (int)$s['id'] ?>"><div class="row g-2"><?php foreach($cats as $c): ?><div class="col-md-4"><label class="form-check"><input type="checkbox" name="category_codes[]" class="form-check-input" value="<?= x($c['code']) ?>" <?= !empty($enabled[(int)$s['id']][$c['code']])?'checked':'' ?>> <span class="form-check-label"><?=x($c['name'])?></span></label></div><?php endforeach; ?></div><button class="btn btn-primary mt-3">Freigaben speichern</button></form></details><?php endforeach; ?>

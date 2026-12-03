@@ -8,9 +8,29 @@ function eightd_rows(PDO $db, string $query, array $params = []): array {
     return $stmt->fetchAll(PDO::FETCH_ASSOC);
 }
 
+/** Betriebsnummer ist vom unveraenderlichen technischen Bereichscode getrennt. */
+function eightd_business_code_ready(PDO $db): bool {
+    try {
+        $stmt = $db->query("SHOW COLUMNS FROM qm8d_service_areas LIKE 'business_code'");
+        return $stmt !== false && $stmt->fetch(PDO::FETCH_ASSOC) !== false;
+    } catch (Throwable $e) { return false; }
+}
+function eightd_business_code_value($raw): ?string {
+    if (!is_string($raw)) throw new InvalidArgumentException('Ungültige Betriebsnummer.');
+    $raw = trim($raw);
+    if ($raw === '') return null;
+    if (strlen($raw)>20 || !preg_match('/^[0-9]+-[0-9]{3}-[0-9]{4}$/D',$raw)) {
+        throw new InvalidArgumentException('Betriebsnummer bitte im Format 1-077-0098 eingeben.');
+    }
+    return $raw;
+}
 function eightd_catalog(PDO $db): array {
     $sites = eightd_rows($db, 'SELECT id,code,name FROM qm8d_site_units WHERE active=1 ORDER BY sort_order,name');
-    $areas = eightd_rows($db, 'SELECT a.id,a.site_id,a.name,a.is_summary FROM qm8d_service_areas a JOIN qm8d_site_units s ON s.id=a.site_id WHERE a.active=1 AND s.active=1 ORDER BY a.id');
+    $hasBusinessCode = eightd_business_code_ready($db);
+    $areaLabel = $hasBusinessCode
+        ? "CASE WHEN a.business_code IS NULL OR a.business_code = '' THEN a.name ELSE CONCAT(a.business_code, ' · ', a.name) END AS name"
+        : 'a.name';
+    $areas = eightd_rows($db, 'SELECT a.id,a.site_id,'.$areaLabel.',a.is_summary'.($hasBusinessCode ? ',a.business_code' : '').' FROM qm8d_service_areas a JOIN qm8d_site_units s ON s.id=a.site_id WHERE a.active=1 AND s.active=1 ORDER BY '.($hasBusinessCode ? 'a.business_code IS NULL,a.business_code,a.name,a.id' : 'a.id'));
     $categories = eightd_rows($db, 'SELECT code,name,is_legacy FROM qm8d_error_categories WHERE active=1 ORDER BY sort_order,name');
     $patterns = eightd_rows($db, 'SELECT p.code,p.name,p.category_code FROM qm8d_error_patterns p JOIN qm8d_error_categories c ON c.code=p.category_code WHERE p.active=1 AND c.active=1 ORDER BY p.sort_order,p.name');
     $processes = eightd_rows($db, 'SELECT code,name FROM qm8d_process_areas WHERE active=1 AND legacy_only=0 ORDER BY sort_order,name');
